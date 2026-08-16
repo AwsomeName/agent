@@ -1,0 +1,9 @@
+node_modules/
+.env
+.env.*
+*.tgz
+.DS_Store
+coverage/
+*.log
+src/native/bin/
+

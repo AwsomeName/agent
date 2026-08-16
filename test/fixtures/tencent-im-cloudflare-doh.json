@@ -1,0 +1,40 @@
+{
+  "Status": 0,
+  "TC": false,
+  "RD": true,
+  "RA": true,
+  "AD": false,
+  "CD": false,
+  "Question": [
+    {
+      "name": "1600142242-cn.rich.my-imcloud.com",
+      "type": 1
+    }
+  ],
+  "Answer": [
+    {
+      "name": "1600142242-cn.rich.my-imcloud.com",
+      "type": 5,
+      "TTL": 60,
+      "data": "cn.imrich.qcloud.com."
+    },
+    {
+      "name": "cn.imrich.qcloud.com",
+      "type": 5,
+      "TTL": 60,
+      "data": "accelerator.tencent-cloud.com."
+    },
+    {
+      "name": "accelerator.tencent-cloud.com",
+      "type": 5,
+      "TTL": 300,
+      "data": "accelerator-v1.tencent-cloud-gslb.com."
+    },
+    {
+      "name": "accelerator-v1.tencent-cloud-gslb.com",
+      "type": 1,
+      "TTL": 60,
+      "data": "38.65.217.224"
+    }
+  ]
+}

@@ -1,0 +1,67 @@
+{
+  "name": "chatcc-agent",
+  "version": "0.8.45",
+  "description": "CCLink Agent - bridges Claude Code CLI with instant messaging",
+  "bin": {
+    "chatcc": "src/cli.js"
+  },
+  "files": [
+    "src/",
+    "!src/native/bin/",
+    "npm-shrinkwrap.json",
+    "README.md",
+    "LICENSE",
+    "SECURITY.md",
+    "CONTRIBUTING.md"
+  ],
+  "scripts": {
+    "install": "node src/install.js",
+    "start": "node src/index.js",
+    "daemon": "node src/cli.js start",
+    "stop": "node src/cli.js stop",
+    "restart": "node src/cli.js restart",
+    "status": "node src/cli.js status",
+    "code": "node src/cli.js code",
+    "test": "jest --verbose --testPathPattern test",
+    "test:cclink-studio": "jest --verbose --runTestsByPath test/cclink-studio-remote.test.js",
+    "probe:acp": "node scripts/probe-acp-v1.js",
+    "probe:claude-protocol": "node scripts/probe-claude-code-protocol.js",
+    "prepublishOnly": "npm test"
+  },
+  "keywords": [
+    "claude",
+    "claude-code",
+    "ai-agent",
+    "chat",
+    "coding-assistant"
+  ],
+  "author": "CCLink",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/AwsomeName/agent.git"
+  },
+  "homepage": "https://github.com/AwsomeName/agent#readme",
+  "bugs": {
+    "url": "https://github.com/AwsomeName/agent/issues"
+  },
+  "os": [
+    "darwin",
+    "linux",
+    "win32"
+  ],
+  "engines": {
+    "node": ">=16.0.0"
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "1.3.0",
+    "@tencentcloud/chat": "3.6.6",
+    "ws": "8.21.0"
+  },
+  "optionalDependencies": {
+    "@anthropic-ai/claude-agent-sdk": "^0.3.204"
+  },
+  "devDependencies": {
+    "jest": "^29.7.0"
+  }
+}

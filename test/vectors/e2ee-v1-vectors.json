@@ -1,0 +1,64 @@
+{
+  "version": 1,
+  "vectors": [
+    {
+      "setup_code": "CC-VECTOR-001@test-env",
+      "normalized_setup_code": "CC-VECTOR-001",
+      "key_id": "c36d93f42813581f7b884f09eae367db",
+      "app_to_agent_key_hex": "87bddf0f154876990d57b18807f72a0180ed259076a939c56491776640c9428a",
+      "agent_to_app_key_hex": "118ad888ab141c71e8c7ea8f36c9d55892632f9c934ca103e9fa551a962c7770",
+      "sender": "client-vector",
+      "recipient": "agent-vector",
+      "handshake": {
+        "offer": {
+          "cc_type": "e2ee_offer",
+          "e2ee_v": 1,
+          "capability": "e2ee_text_fields_v2",
+          "key_id": "c36d93f42813581f7b884f09eae367db",
+          "handshake_id": "handshake-vector-001",
+          "agent_id": "agent-vector",
+          "client_id": "client-vector",
+          "challenge_agent": "Y2hhbGxlbmdlLWFnZW50LXZlY3Rvci0wMDE=",
+          "mac": "tzPT7BXAfrfVyzNHlHBpj1eIdFtKAzHsckPBNO70PIg="
+        },
+        "ack": {
+          "cc_type": "e2ee_ack",
+          "e2ee_v": 1,
+          "capability": "e2ee_text_fields_v2",
+          "key_id": "c36d93f42813581f7b884f09eae367db",
+          "handshake_id": "handshake-vector-001",
+          "agent_id": "agent-vector",
+          "client_id": "client-vector",
+          "challenge_agent": "Y2hhbGxlbmdlLWFnZW50LXZlY3Rvci0wMDE=",
+          "challenge_app": "Y2hhbGxlbmdlLWFwcC12ZWN0b3ItMDAx",
+          "mac": "cVIcOobH8jj/m+ZoMUTBpVgjVtLCB6jKshrXMCXr23Q="
+        },
+        "ready": {
+          "cc_type": "e2ee_ready",
+          "e2ee_v": 1,
+          "capability": "e2ee_text_fields_v2",
+          "key_id": "c36d93f42813581f7b884f09eae367db",
+          "handshake_id": "handshake-vector-001",
+          "agent_id": "agent-vector",
+          "client_id": "client-vector",
+          "challenge_agent": "Y2hhbGxlbmdlLWFnZW50LXZlY3Rvci0wMDE=",
+          "challenge_app": "Y2hhbGxlbmdlLWFwcC12ZWN0b3ItMDAx",
+          "mac": "+GQJe85HidHQ5VnuWWYV0vyjKvFgDrXsWiKGA80ykB4="
+        }
+      },
+      "text_field": {
+        "plaintext": "你好 E2EE",
+        "field_context": "user_text\u001freq-1\u001f\u001fcontent",
+        "message_id": "text-field-vector-001",
+        "nonce_hex": "000102030405060708090a0b",
+        "envelope": {
+          "e2ee_v": 1,
+          "key_id": "c36d93f42813581f7b884f09eae367db",
+          "message_id": "text-field-vector-001",
+          "nonce": "AAECAwQFBgcICQoL",
+          "ciphertext": "emnNZMT4bL8/mW6aH1r3LKICkcurr+ZrkVvd"
+        }
+      }
+    }
+  ]
+}
