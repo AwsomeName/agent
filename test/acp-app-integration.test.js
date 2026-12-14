@@ -1,10 +1,12 @@
 const path = require('path');
 const { spawnSync } = require('child_process');
 
+const { ACP_MIN_NODE_MAJOR, nodeMajor } = require('../src/acp/sdk');
+const sdkTest = nodeMajor() >= ACP_MIN_NODE_MAJOR ? test : test.skip;
 const runner = path.join(__dirname, 'fixtures', 'run-acp-app-integration.js');
 
 describe('ACP App to runtime vertical slice', () => {
-  test('routes text, Stop, and one-time approval through SessionStore and real ACP stdio', () => {
+  sdkTest('routes text, Stop, and one-time approval through SessionStore and real ACP stdio', () => {
     const result = spawnSync(process.execPath, [runner], {
       cwd: path.join(__dirname, '..'),
       encoding: 'utf8',

@@ -381,7 +381,7 @@ describe('handleUserTextMessage', () => {
         workspaceRestricted: true,
       })
     );
-    fs.rmSync(link, { force: true });
+    fs.unlinkSync(link);
     fs.rmSync(root, { recursive: true, force: true });
   });
 

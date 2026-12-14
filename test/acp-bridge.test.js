@@ -15,9 +15,16 @@ const {
 } = require('../src/acp/process-launcher');
 const {
   acpError,
+  ACP_MIN_NODE_MAJOR,
+  nodeMajor,
   assertAcpNodeVersion,
   loadAcpSdk,
 } = require('../src/acp/sdk');
+
+// Only subprocesses loading the actual ACP SDK need its Node runtime.
+// Keep protocol, controller and permission tests active on older Node.
+const supportsAcpSdk = nodeMajor() >= ACP_MIN_NODE_MAJOR;
+const sdkTest = supportsAcpSdk ? test : test.skip;
 
 const fakeServer = path.join(__dirname, 'fixtures', 'fake-acp-server.js');
 const crashBridgeFixture = path.join(__dirname, 'fixtures', 'acp-bridge-crash-fixture.js');
@@ -332,7 +339,19 @@ describe('ACP V1 protocol prototype', () => {
     expect(proc.signalCode).toBe('SIGTERM');
   });
 
-  test('crosses real child stdio through the official SDK and fake ACP server', () => {
+  if (!supportsAcpSdk) {
+    test('reports the unsupported Node version before starting an ACP session', () => {
+      const result = runProtocolProbe();
+      expect(result.error).toBeUndefined();
+      expect(result.status).toBe(1);
+      expect(JSON.parse(result.stdout)).toMatchObject({
+        ok: false,
+        code: 'ACP_NODE_VERSION_UNSUPPORTED',
+      });
+    });
+  }
+
+  sdkTest('crosses real child stdio through the official SDK and fake ACP server', () => {
     const result = runProtocolProbe();
     expect(result.error).toBeUndefined();
     expect(result.status).toBe(0);
@@ -345,7 +364,7 @@ describe('ACP V1 protocol prototype', () => {
     }));
   });
 
-  test('forces and verifies the descriptor manual mode before the first prompt', () => {
+  sdkTest('forces and verifies the descriptor manual mode before the first prompt', () => {
     const result = runProtocolProbe([], [
       '--permission-config-id', 'mode',
       '--manual-permission-value', 'default',
@@ -358,7 +377,7 @@ describe('ACP V1 protocol prototype', () => {
     }));
   });
 
-  test('fails closed when the descriptor manual mode is not advertised', () => {
+  sdkTest('fails closed when the descriptor manual mode is not advertised', () => {
     const result = runProtocolProbe(['missing-manual-mode'], [
       '--permission-config-id', 'mode',
       '--manual-permission-value', 'default',
@@ -371,7 +390,7 @@ describe('ACP V1 protocol prototype', () => {
     }));
   });
 
-  test.each([
+  sdkTest.each([
     ['malformed initialize', 'malformed-initialize', 'ACP_PROTOCOL_ERROR'],
     ['wrong protocol version', 'wrong-version', 'ACP_PROTOCOL_MISMATCH'],
     ['runtime exit during prompt', 'exit-during-prompt', 'ACP_RUNTIME_EXITED'],
@@ -386,7 +405,7 @@ describe('ACP V1 protocol prototype', () => {
     }));
   });
 
-  test.each([
+  sdkTest.each([
     ['process exit', 'exit-during-prompt', 'ACP_RUNTIME_EXITED'],
     ['stdout transport close', 'close-stdout-during-prompt', 'ACP_TRANSPORT_CLOSED'],
   ])('maps a real ACP child %s to one App failure without replaying the prompt', (
@@ -1301,7 +1320,7 @@ describe('ACP V1 protocol prototype', () => {
     await bridge.killAll();
   });
 
-  test('crosses real ACP stdio for session/cancel and resolves the pending prompt', () => {
+  sdkTest('crosses real ACP stdio for session/cancel and resolves the pending prompt', () => {
     const result = spawnSync(process.execPath, [
       probeScript,
       '--runtime-id', 'fake_acp',
@@ -1326,7 +1345,7 @@ describe('ACP V1 protocol prototype', () => {
     }));
   });
 
-  test('kills a real ACP child that accepts cancel transport but never settles prompt', () => {
+  sdkTest('kills a real ACP child that accepts cancel transport but never settles prompt', () => {
     const result = spawnSync(process.execPath, [stubbornCancelFixture], {
       cwd: process.cwd(),
       encoding: 'utf8',
@@ -1419,7 +1438,7 @@ describe('ACP V1 protocol prototype', () => {
     await bridge.killAll();
   });
 
-  test('crosses real ACP stdio through session/load without duplicating replayed history', () => {
+  sdkTest('crosses real ACP stdio through session/load without duplicating replayed history', () => {
     const result = spawnSync(process.execPath, [resumeBridgeFixture, 'resume'], {
       cwd: process.cwd(),
       encoding: 'utf8',
@@ -1441,7 +1460,7 @@ describe('ACP V1 protocol prototype', () => {
     }));
   });
 
-  test('maps a real session/load protocol failure to a stable retryable resume error', () => {
+  sdkTest('maps a real session/load protocol failure to a stable retryable resume error', () => {
     const result = spawnSync(process.execPath, [resumeBridgeFixture, 'resume-fail'], {
       cwd: process.cwd(),
       encoding: 'utf8',
@@ -1462,7 +1481,7 @@ describe('ACP V1 protocol prototype', () => {
     }));
   });
 
-  test('maps a runtime exit during session/load to one stable resume failure', () => {
+  sdkTest('maps a runtime exit during session/load to one stable resume failure', () => {
     const result = spawnSync(process.execPath, [resumeBridgeFixture, 'exit-during-load'], {
       cwd: process.cwd(),
       encoding: 'utf8',
@@ -1483,7 +1502,7 @@ describe('ACP V1 protocol prototype', () => {
     }));
   });
 
-  test('accepts a valid session/load response without session/new config options', () => {
+  sdkTest('accepts a valid session/load response without session/new config options', () => {
     const result = spawnSync(process.execPath, [resumeBridgeFixture, 'resume-no-config'], {
       cwd: process.cwd(),
       encoding: 'utf8',
@@ -1502,7 +1521,7 @@ describe('ACP V1 protocol prototype', () => {
     }));
   });
 
-  test('continues persisted context across two real ACP child processes', () => {
+  sdkTest('continues persisted context across two real ACP child processes', () => {
     const result = spawnSync(process.execPath, [restartBridgeFixture], {
       cwd: process.cwd(),
       encoding: 'utf8',
