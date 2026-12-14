@@ -15,8 +15,8 @@ const {
 
 describe('main-entry single-router contract', () => {
   test('delegates every production route without keeping a second cc_type switch', () => {
-    const indexSource = fs.readFileSync(path.join(__dirname, '..', '..', 'agent', 'src', 'index.js'), 'utf8');
-    const routerSource = fs.readFileSync(path.join(__dirname, '..', '..', 'agent', 'src', 'agent-message-router.js'), 'utf8');
+    const indexSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'index.js'), 'utf8');
+    const routerSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'agent-message-router.js'), 'utf8');
     const extractedTypes = [
       'user_text',
       'user_text_chunk',

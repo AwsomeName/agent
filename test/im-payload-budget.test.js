@@ -6,6 +6,13 @@ const {
 } = require('../src/im-payload-budget');
 
 describe('IM payload budget', () => {
+  test('usage pages are never silently shrunk while advancing a cursor', () => {
+    const page = { cc_type: 'usage_sync_response', version: 1, request_id: 'pull', next_cursor: 'cursor',
+      records: [{ record_id: 'a', raw_usage: { input_tokens: 4 } }] };
+    expect(sanitizeOutgoingCustomMessage(page, 7168)).toEqual(page);
+    expect(() => sanitizeOutgoingCustomMessage({ ...page, records: Array(100).fill(page.records[0]) }, 1000))
+      .toThrow('Usage sync page exceeds the transport budget');
+  });
   test('truncates by UTF-8 bytes without splitting multibyte characters', () => {
     const result = truncateUtf8('诸葛亮'.repeat(20), 10);
 
@@ -127,7 +134,7 @@ describe('IM payload budget', () => {
       capabilities: { runtime_select: true, file_tree: true },
       runtime_capabilities: { runtime_select: true, file_tree: true },
       diagnostic_workspace: {
-        path: '/Users/lc/.chatcc/diagnostic-workspace',
+        path: '/Users/test/.chatcc/diagnostic-workspace',
         name: 'ChatCC Diagnostic Workspace',
         kind: 'diagnostic',
       },
@@ -149,7 +156,7 @@ describe('IM payload budget', () => {
     expect(sanitized.payload_truncated).toBe(true);
     expect(sanitized.agentVersion).toBe('0.7.96');
     expect(sanitized.diagnostic_workspace).toEqual(expect.objectContaining({
-      path: '/Users/lc/.chatcc/diagnostic-workspace',
+      path: '/Users/test/.chatcc/diagnostic-workspace',
       name: 'ChatCC Diagnostic Workspace',
       kind: 'diagnostic',
     }));
@@ -184,6 +191,11 @@ describe('IM payload budget', () => {
       preflight_error: '诊断信息'.repeat(300),
       capabilities: { streaming: true, runtime_select: true },
     }));
+    const capabilityMap = {
+      file_markdown_open_v4: true,
+      file_markdown_download_v2: true,
+      file_markdown_save_chunked_v1: true,
+    };
     const sanitized = sanitizeOutgoingCustomMessage({
       cc_type: 'server_meta',
       v: 2,
@@ -192,6 +204,8 @@ describe('IM payload budget', () => {
       seq: 1,
       request_id: 'meta-e2ee-large',
       hostname: 'host',
+      capability_map: capabilityMap,
+      file_markdown_chunked_max_bytes: 262144,
       runtimes,
       runtime_inventory: { version: 1, runtimes },
       skill_inventory: { skills: Array.from({ length: 100 }, (_, index) => ({
@@ -202,6 +216,227 @@ describe('IM payload budget', () => {
     expect(jsonBytes(sanitized)).toBeLessThanOrEqual(7 * 1024);
     expect(sanitized.cc_type).toBe('server_meta');
     expect(sanitized.request_id).toBe('meta-e2ee-large');
+    expect(sanitized.capability_map).toEqual(capabilityMap);
+    expect(sanitized.file_markdown_chunked_max_bytes).toBe(262144);
+  });
+
+  test.each([MAX_CUSTOM_DATA_BYTES, 7 * 1024])(
+    'removes capability runtime details but preserves dynamic capability facts under %i bytes',
+    (budget) => {
+      const capabilityMap = {
+        terminal_workspace_pty: true,
+        file_write: true,
+        file_create: true,
+        file_create_direct: true,
+        file_rename: true,
+        file_rename_direct: true,
+        file_delete: true,
+        file_mutation_chunked: true,
+        file_markdown_open_v3: true,
+        file_markdown_save_v3: true,
+        file_markdown_open_v4: true,
+        file_markdown_download_v2: true,
+        file_markdown_save_chunked_v1: true,
+      };
+      const runtimeDiagnostics = Array.from({ length: 24 }, (_, runtimeIndex) => ({
+        id: `runtime-${runtimeIndex}`,
+        label: `Runtime ${runtimeIndex}`,
+        command_resolved_path: `/very/long/runtime/path/${runtimeIndex}/binary`,
+        warning: 'diagnostic'.repeat(100),
+        capabilities: Object.fromEntries(
+          Array.from({ length: 50 }, (_, capabilityIndex) => [
+            `runtime_feature_${capabilityIndex}`, true,
+          ])
+        ),
+      }));
+      const envelope = {
+        cc_type: 'capability_probe_response',
+        v: 2,
+        min_v: 2,
+        sender: { kind: 'agent', version: '0.8.test', capabilities: ['capability_probe'] },
+        seq: 42,
+        request_id: 'probe-request',
+        trace_id: 'probe-trace',
+        traceId: 'probe-trace',
+        agent_id: 'agent-1',
+        client_id: 'studio-1',
+        agentVersion: '0.8.test',
+        agent_version: '0.8.test',
+        protocolVersion: 2,
+        protocol_version: 2,
+        minProtocolVersion: 2,
+        min_protocol_version: 2,
+        capability_probe_complete: true,
+        runtime: 'claude_code',
+        runtime_label: 'Claude Code',
+        runtime_probe: {
+          version: 1,
+          refresh_state: 'ready',
+          checked_at: '2026-08-16T00:00:00.000Z',
+          stale: false,
+          runtimes: runtimeDiagnostics,
+        },
+        capabilities: {
+          file: {
+            write: true, create: true, rename: true, delete: true,
+            mutation_chunked: true, markdown_open_v3: true, markdown_save_v3: true,
+          },
+          shell: { terminal_workspace_pty: true },
+        },
+        capability_map: capabilityMap,
+        capability_list: Object.keys(capabilityMap),
+        terminal_workspace_pty_status: 'available',
+        terminal_workspace_pty_reason: '',
+        file_mutation_protocol_version: 2,
+        file_mutation_fingerprint_version: 2,
+        file_mutation_status: 'available',
+        file_mutation_reason: '',
+        file_mutation_limits: { max_file_bytes: 2097152 },
+        file_create_status: 'available',
+        file_create_reason: '',
+        file_rename_status: 'available',
+        file_rename_reason: '',
+        file_markdown_inline_max_bytes: 1048576,
+        file_markdown_chunked_max_bytes: 262144,
+      };
+
+      expect(jsonBytes(envelope)).toBeGreaterThan(budget);
+      const sanitized = sanitizeOutgoingCustomMessage(envelope, budget);
+
+      expect(jsonBytes(sanitized)).toBeLessThanOrEqual(budget);
+      expect(sanitized).toMatchObject({
+        cc_type: 'capability_probe_response',
+        request_id: 'probe-request',
+        trace_id: 'probe-trace',
+        capability_probe_complete: true,
+        runtime: 'claude_code',
+        capability_map: capabilityMap,
+        capability_list: Object.keys(capabilityMap),
+        terminal_workspace_pty_status: 'available',
+        terminal_workspace_pty_reason: '',
+        file_mutation_status: 'available',
+        file_create_status: 'available',
+        file_rename_status: 'available',
+        file_markdown_inline_max_bytes: 1048576,
+        file_markdown_chunked_max_bytes: 262144,
+        payload_truncated: true,
+        payload_truncation_reason: 'capability_probe_runtime_details_removed',
+      });
+      expect(sanitized.runtime_probe).toEqual(expect.objectContaining({
+        version: 1,
+        refresh_state: 'ready',
+        stale: false,
+      }));
+      expect(sanitized.runtime_probe).not.toHaveProperty('runtimes');
+    }
+  );
+
+  test('returns an explicit incomplete result when capability core fields cannot fit', () => {
+    const capabilityMap = Object.fromEntries(
+      Array.from({ length: 500 }, (_, index) => [`dynamic_capability_${index}`, true])
+    );
+    const sanitized = sanitizeOutgoingCustomMessage({
+      cc_type: 'capability_probe_response',
+      v: 2,
+      min_v: 2,
+      sender: { kind: 'agent', version: '0.8.test', capabilities: ['capability_probe'] },
+      seq: 43,
+      request_id: 'probe-too-large',
+      trace_id: 'probe-too-large-trace',
+      agentVersion: '0.8.test',
+      protocolVersion: 2,
+      runtime: 'claude_code',
+      capabilities: { agent: capabilityMap },
+      capability_map: capabilityMap,
+      capability_list: Object.keys(capabilityMap),
+      runtime_probe: { version: 1, refresh_state: 'ready', stale: false },
+    }, 7 * 1024);
+
+    expect(jsonBytes(sanitized)).toBeLessThanOrEqual(7 * 1024);
+    expect(sanitized).toMatchObject({
+      cc_type: 'capability_probe_response',
+      request_id: 'probe-too-large',
+      trace_id: 'probe-too-large-trace',
+      capability_probe_complete: false,
+      status: 'error',
+      code: 'CAPABILITY_PROBE_INCOMPLETE',
+      payload_truncated: true,
+      payload_truncation_reason: 'capability_probe_core_exceeds_budget',
+    });
+    expect(sanitized).not.toHaveProperty('capability_map');
+  });
+
+  test('never changes an explicitly incomplete capability response back to complete', () => {
+    const sanitized = sanitizeOutgoingCustomMessage({
+      cc_type: 'capability_probe_response',
+      v: 2,
+      min_v: 2,
+      sender: { kind: 'agent', version: '0.8.test', capabilities: ['capability_probe'] },
+      seq: 44,
+      request_id: 'probe-failed',
+      trace_id: 'probe-failed-trace',
+      agentVersion: '0.8.test',
+      protocolVersion: 2,
+      capability_probe_complete: false,
+      status: 'error',
+      code: 'RUNTIME_DISCOVERY_FAILED',
+      message: 'discovery failed',
+      capabilities: { agent: Object.fromEntries(
+        Array.from({ length: 500 }, (_, index) => [`feature_${index}`, true])
+      ) },
+      runtime_probe: { version: 1, refresh_state: 'error', stale: true },
+    }, 2 * 1024);
+
+    expect(jsonBytes(sanitized)).toBeLessThanOrEqual(2 * 1024);
+    expect(sanitized).toMatchObject({
+      request_id: 'probe-failed',
+      trace_id: 'probe-failed-trace',
+      capability_probe_complete: false,
+      status: 'error',
+      code: 'RUNTIME_DISCOVERY_FAILED',
+    });
+  });
+
+  test('uses a correlated minimum incomplete response and reports when even it cannot fit', () => {
+    const envelope = {
+      cc_type: 'capability_probe_response',
+      v: 2,
+      min_v: 2,
+      sender: { kind: 'agent', version: '0.8.test', capabilities: ['capability_probe'] },
+      seq: 45,
+      request_id: '00000000-0000-4000-8000-000000000101',
+      trace_id: '00000000-0000-4000-8000-000000000101',
+      agentVersion: '0.8.test',
+      protocolVersion: 2,
+      capability_map: Object.fromEntries(
+        Array.from({ length: 500 }, (_, index) => [`feature_${index}`, true])
+      ),
+    };
+    const sanitized = sanitizeOutgoingCustomMessage(envelope, 512);
+
+    expect(jsonBytes(sanitized)).toBeLessThanOrEqual(512);
+    expect(sanitized).toEqual({
+      cc_type: 'capability_probe_response',
+      v: 2,
+      min_v: 2,
+      request_id: envelope.request_id,
+      trace_id: envelope.trace_id,
+      agentVersion: '0.8.test',
+      protocolVersion: 2,
+      capability_probe_complete: false,
+      status: 'error',
+      code: 'CAPABILITY_PROBE_INCOMPLETE',
+    });
+    const minimumBytes = jsonBytes(sanitized);
+    expect(() => sanitizeOutgoingCustomMessage(envelope, minimumBytes - 1)).toThrow(
+      expect.objectContaining({
+        code: 'IM_CAPABILITY_PROBE_FAILURE_TOO_LARGE',
+        request_id: envelope.request_id,
+        trace_id: envelope.trace_id,
+        minimum_bytes: minimumBytes,
+        max_bytes: minimumBytes - 1,
+      })
+    );
   });
 
   test('compacts large tool content under the smaller E2EE inner budget', () => {

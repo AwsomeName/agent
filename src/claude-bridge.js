@@ -6,7 +6,7 @@ const os = require('os');
 const path = require('path');
 const { StreamBuffer, splitByUTF8Bytes } = require('./stream-buffer');
 const { ProcessQueue, QUEUE_CANCELLED } = require('./process-queue');
-const { PERMISSION_MODES, PERMISSION_ACTIONS, normalizePermission } = require('./constants');
+const { PERMISSION_MODES } = require('./constants');
 const { startTrace, getTraceId } = require('./trace');
 const logUploader = require('./log-uploader');
 const {
@@ -33,6 +33,8 @@ const {
 } = require('./claude-adapter');
 const { getVersion } = require('./version');
 const { controlAccepted, controlRejected } = require('./control-result');
+const { buildPermissions, buildRuntimePermissionProfile } = require('./runtime-permission-profile');
+const { RuntimeToolIDMap } = require('./runtime-tool-id-map');
 
 function envMs(name, fallback) {
   const value = Number(process.env[name]);
@@ -40,32 +42,15 @@ function envMs(name, fallback) {
 }
 
 function normalizeBridgePermissions(permissions = null) {
-  if (!permissions || typeof permissions !== 'object') {
-    return {
-      defaultMode: PERMISSION_MODES.AUTO_ALL,
-      fileRead: PERMISSION_ACTIONS.AUTO_ALLOW,
-      fileEdit: PERMISSION_ACTIONS.AUTO_ALLOW,
-      codeExec: PERMISSION_ACTIONS.AUTO_ALLOW,
-    };
-  }
-  const defaultMode = normalizePermission(permissions.defaultMode || permissions.default_mode || PERMISSION_MODES.AUTO_ALL);
-  const defaultAction = defaultMode === PERMISSION_MODES.AUTO_ALL
-    ? PERMISSION_ACTIONS.AUTO_ALLOW
-    : PERMISSION_ACTIONS.CONFIRM;
-  return {
-    defaultMode,
-    fileRead: normalizePermission(permissions.fileRead || permissions.file_read || defaultAction),
-    fileEdit: normalizePermission(permissions.fileEdit || permissions.file_edit || defaultAction),
-    codeExec: normalizePermission(permissions.codeExec || permissions.code_exec || defaultAction),
-  };
+  return buildPermissions(permissions);
 }
 
 function questionAnswerTimeoutMs() {
   return envMs('CHATCC_QUESTION_ANSWER_TIMEOUT_MS', 5 * 60 * 1000);
 }
 
-function toolApprovalTimeoutMs() {
-  return envMs('CHATCC_TOOL_APPROVAL_TIMEOUT_MS', 60 * 1000);
+function expiredQuestionTtlMs() {
+  return envMs('CHATCC_EXPIRED_QUESTION_TTL_MS', 24 * 60 * 60 * 1000);
 }
 
 function firstOutputTimeoutMs(route = {}) {
@@ -263,6 +248,25 @@ function summarizeToolInput(toolName, input = {}) {
   }
   const redacted = redactDiagnosticText(summary).replace(/\s+/g, ' ').trim();
   return redacted.length > 500 ? `${redacted.slice(0, 500)}...[truncated]` : redacted;
+}
+
+function toolInputCorrelationFingerprint(input = {}) {
+  const normalize = (value) => {
+    if (Array.isArray(value)) return value.map(normalize);
+    if (value && typeof value === 'object') {
+      return Object.fromEntries(Object.keys(value).sort()
+        .filter(key => value[key] !== undefined)
+        .map(key => [key, normalize(value[key])]));
+    }
+    return value;
+  };
+  try {
+    return crypto.createHash('sha256')
+      .update(JSON.stringify(normalize(input)))
+      .digest('hex');
+  } catch {
+    return '';
+  }
 }
 
 function durationToMs(value, unit = '') {
@@ -470,50 +474,31 @@ function isSafeReadOnlyBashCommand(command, cwd) {
 
 function classifyToolPolicy(toolName, input = {}, cwd = process.cwd()) {
   const name = String(toolName || '');
-  const command = String(input?.command || '');
   if (['Read', 'read', 'Glob', 'Grep', 'WebSearch', 'WebFetch'].includes(name)) {
     return {
       toolCategory: 'file_read',
-      riskLevel: 'low',
-      approvalReason: '读取文件或搜索内容，按 App 全局权限策略处理',
+      riskLevel: 'medium',
+      approvalReason: '',
     };
   }
   if (['Edit', 'Write', 'MultiEdit'].includes(name)) {
     return {
       toolCategory: 'file_edit',
       riskLevel: 'medium',
-      approvalReason: '修改文件内容，按 App 全局权限策略处理',
+      approvalReason: '',
     };
   }
   if (name === 'Bash') {
-    if (isSafeReadOnlyBashCommand(command, cwd)) {
-      return {
-        toolCategory: 'file_read',
-        riskLevel: 'low',
-        approvalReason: '只读 Bash 命令，按 App 全局权限策略处理',
-      };
-    }
-    const lower = command.toLowerCase();
-    const writesFilesystem = /\b(chmod|chown|chgrp|rm|mv|cp|mkdir|rmdir|touch|tee|dd|truncate|install|ln)\b|\bsed\s+-i\b|\bfind\b[\s\S]*\s-delete\b/.test(lower);
-    if (writesFilesystem) {
-      return {
-        toolCategory: 'file_edit',
-        riskLevel: 'medium',
-        approvalReason: 'Bash 命令会修改文件或目录，按 App 全局权限策略处理',
-      };
-    }
-    const highRisk = /\b(sudo|su|curl|wget|scp|rsync|ssh|python|python3|node|npm|pnpm|yarn|bash|sh|zsh|fish|perl|ruby)\b/.test(lower)
-      || extractAbsolutePathsFromShell(command).some(candidate => candidate !== '/dev/null' && !isPathLexicallyInWorkspace(candidate, cwd));
     return {
-      toolCategory: highRisk ? 'high_risk' : 'code_exec',
-      riskLevel: highRisk ? 'high' : 'medium',
-      approvalReason: highRisk ? '高风险 Bash 命令，按 App 全局权限策略处理' : 'Bash 命令可能执行或修改环境，按 App 全局权限策略处理',
+      toolCategory: 'code_exec',
+      riskLevel: 'medium',
+      approvalReason: '',
     };
   }
   return {
     toolCategory: 'code_exec',
     riskLevel: 'medium',
-    approvalReason: '未知工具，按 App 全局权限策略处理',
+    approvalReason: '',
   };
 }
 
@@ -553,6 +538,30 @@ function killProcessGroup(proc, signal = 'SIGTERM') {
   } catch {
     return false;
   }
+}
+
+function settleWithin(promise, timeoutMs) {
+  const ms = Math.max(1, Number(timeoutMs) || 1);
+  return new Promise((resolve) => {
+    let finished = false;
+    const finish = (result) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+    const timer = setTimeout(() => finish({ status: 'timeout' }), ms);
+    timer.unref?.();
+    Promise.resolve(promise).then(
+      value => finish({ status: 'fulfilled', value }),
+      error => finish({ status: 'rejected', error })
+    );
+  });
+}
+
+function bestEffortStreamFD(stream) {
+  const candidate = stream?.fd ?? stream?._handle?.fd;
+  return Number.isInteger(candidate) && candidate >= 0 ? candidate : null;
 }
 
 function summarizeClaudeEvent(event) {
@@ -604,7 +613,6 @@ function diagnosticFields(entry = {}) {
     last_tool_name: tool.name || last.tool_name || '',
     last_tool_use_id: tool.id || last.tool_use_id || '',
     last_tool_state: tool.state || '',
-    last_tool_input: tool.inputSummary || '',
     last_tool_age_ms: tool.at ? Date.now() - tool.at : '',
     last_tool_result_id: result.id || '',
     last_tool_result_error: result.isError === undefined ? '' : String(result.isError),
@@ -679,7 +687,6 @@ function diagnosticSuffix(entry = {}) {
     fields.provider_route && `provider_route=${fields.provider_route}`,
     fields.last_tool_name && `last_tool=${fields.last_tool_name}`,
     fields.last_tool_state && `tool_state=${fields.last_tool_state}`,
-    fields.last_tool_input && `input=${fields.last_tool_input.slice(0, 160)}`,
     fields.last_tool_use_id && `tool_id=${fields.last_tool_use_id}`,
     fields.last_task_id && `task_id=${fields.last_task_id}`,
     fields.last_task_status && `task_status=${fields.last_task_status}`,
@@ -806,16 +813,26 @@ class ClaudeBridge {
     }
   }
   constructor(imClient, options = {}) {
+    this._usageStore = options.usageStore || null;
     this.imClient = imClient;
     this._spawn = options.spawn || spawn;
+    this._onToolApprovalTerminal = typeof options.onToolApprovalTerminal === 'function'
+      ? options.onToolApprovalTerminal
+      : null;
     this._activeProcesses = new Map();
-    this._pendingToolApprovals = new Map();
     this._pendingPermissionRequests = new Map();
     this._toolUseBlockQueue = new Map();
     this._askedQuestionIds = new Map(); // msgID → Set<tool_use_id>
     this._pendingQuestionRequests = new Map(); // tool_use_id → { requestId, msgID, replyTo, sessionID, questions }
+    this._terminalQuestionRequests = new Map(); // session/tool_use_id → terminal question tombstone
     this._earlyQuestionAnswers = new Map(); // tool_use_id → { answers, from, timer }
-    this._toolMeta = new Map(); // tool_use_id → { toolName, input }
+    this._terminalReceipts = new Map(); // Agent msg_id → settled turn receipt
+    this._terminalReceiptTtlMs = Number.isFinite(options.terminalReceiptTtlMs)
+      ? Math.max(1, options.terminalReceiptTtlMs)
+      : envMs('CHATCC_CLAUDE_TERMINAL_RECEIPT_TTL_MS', 5 * 60 * 1000);
+    this._terminalReceiptMaxEntries = Number.isFinite(options.terminalReceiptMaxEntries)
+      ? Math.max(1, options.terminalReceiptMaxEntries)
+      : 1000;
     this._queue = new ProcessQueue({
       maxConcurrency: options.maxConcurrency || 5,
       queueTimeout: options.queueTimeout || 5 * 60 * 1000,
@@ -824,6 +841,91 @@ class ClaudeBridge {
 
   getQueueStatus() {
     return this._queue.getStatus();
+  }
+
+  _canEmitTurn(msgID, expectedEntry = null) {
+    const entry = this._activeProcesses.get(msgID);
+    if (!expectedEntry) return !entry || entry.acceptRuntimeEvents !== false;
+    return entry === expectedEntry && entry.acceptRuntimeEvents !== false;
+  }
+
+  activeSummary(limit = 5) {
+    const now = Date.now();
+    return [...this._activeProcesses.entries()].slice(0, limit).map(([msgID, entry]) => ({
+      kind: 'runtime_turn',
+      runtime: 'claude_code',
+      adapter: entry.adapter || 'cli',
+      msg_id: msgID,
+      request_id: entry.requestID || '',
+      trace_id: entry.traceID || '',
+      session_id: entry.sessionID || '',
+      pid: entry.proc?.pid || null,
+      elapsed_ms: Math.max(0, now - (entry.startedAt || entry.lastEventAt || now)),
+      last_event: entry.lastClaudeEvent || null,
+      protocol_terminal_seen: !!entry.protocolTerminalSeen,
+      process_exit_seen: !!entry.processExitSeen,
+      process_close_seen: !!entry.processCloseSeen,
+      terminal_state: entry.terminalSettlement?.outcome || '',
+      stdin_writable: !!entry.proc?.stdin?.writable,
+      stdin_fd: bestEffortStreamFD(entry.proc?.stdin),
+      stdout_fd: bestEffortStreamFD(entry.proc?.stdout),
+      stderr_fd: bestEffortStreamFD(entry.proc?.stderr),
+      stdout_destroyed: !!entry.proc?.stdout?.destroyed,
+      stderr_destroyed: !!entry.proc?.stderr?.destroyed,
+    }));
+  }
+
+  _pruneTerminalReceipts(now = Date.now()) {
+    const cutoff = now - this._terminalReceiptTtlMs;
+    for (const [msgID, receipt] of this._terminalReceipts) {
+      if (receipt.cachedAt < cutoff) this._terminalReceipts.delete(msgID);
+    }
+  }
+
+  _cacheTerminalReceipt(entry) {
+    const settlement = entry?.terminalSettlement;
+    const msgID = entry?.msgID || '';
+    if (!msgID || !settlement?.payload) return null;
+    this._pruneTerminalReceipts();
+    const receipt = {
+      msgID,
+      sessionID: entry.sessionID || '',
+      requestID: entry.requestID || msgID,
+      traceID: entry.traceID || '',
+      outcome: settlement.outcome,
+      payload: settlement.payload,
+      deliveryState: settlement.deliveryState,
+      cachedAt: Date.now(),
+    };
+    settlement.receipt = receipt;
+    this._terminalReceipts.delete(msgID);
+    this._terminalReceipts.set(msgID, receipt);
+    while (this._terminalReceipts.size > this._terminalReceiptMaxEntries) {
+      const oldest = this._terminalReceipts.keys().next().value;
+      if (!oldest) break;
+      this._terminalReceipts.delete(oldest);
+    }
+    return receipt;
+  }
+
+  _getTerminalReceipt(msgID, sessionID, requestID) {
+    this._pruneTerminalReceipts();
+    const receipt = this._terminalReceipts.get(msgID);
+    if (!receipt) return null;
+    if (receipt.sessionID !== sessionID || receipt.requestID !== requestID) {
+      logUploader.collect('ERROR', '[ChatTrace] terminal_receipt_correlation_mismatch', {
+        tag: 'ChatTrace',
+        msg_id: msgID,
+        session_id: sessionID,
+        request_id: requestID,
+        receipt_session_id: receipt.sessionID,
+        receipt_request_id: receipt.requestID,
+        critical: true,
+        flushSoon: true,
+      });
+      return null;
+    }
+    return receipt;
   }
 
   _resolveClaudeInputMode(images = [], permissions = null) {
@@ -842,45 +944,202 @@ class ClaudeBridge {
     };
   }
 
-  _requiresApproval(toolName, permissions) {
-    const normalizedPermissions = normalizeBridgePermissions(permissions);
-    if (normalizedPermissions.defaultMode === PERMISSION_MODES.AUTO_ALL) return false;
-
-    const TOOL_CATEGORY = {
-      'Read': 'fileRead', 'read': 'fileRead',
-      'Glob': 'fileRead', 'Grep': 'fileRead',
-      'WebSearch': 'fileRead', 'WebFetch': 'fileRead',
-      'Edit': 'fileEdit', 'Write': 'fileEdit',
-      'Bash': 'codeExec',
-    };
-    const category = TOOL_CATEGORY[toolName];
-
-    // AUTO_READ is a preset: known read-category tools are allowed; writes,
-    // code execution, and unknown tools still follow stricter handling below.
-    if (category) {
-      if (normalizedPermissions.defaultMode === PERMISSION_MODES.AUTO_READ && category === 'fileRead') return false;
-      return (normalizedPermissions[category] || PERMISSION_ACTIONS.CONFIRM) !== PERMISSION_ACTIONS.AUTO_ALLOW;
-    }
-
-    // Unknown tools must never be auto-allowed by the read-only preset.
-    return true;
-  }
-
-  _requiresApprovalForTool(toolName, toolInput, permissions, cwd) {
-    if (toolName === 'Bash' && isSafeReadOnlyBashCommand(toolInput?.command, cwd)) {
-      const normalizedPermissions = normalizeBridgePermissions(permissions);
-      if (normalizedPermissions.defaultMode === PERMISSION_MODES.AUTO_ALL) return false;
-      if (normalizedPermissions.defaultMode === PERMISSION_MODES.AUTO_READ) return false;
-      return (normalizedPermissions.fileRead || PERMISSION_ACTIONS.CONFIRM) !== PERMISSION_ACTIONS.AUTO_ALLOW;
-    }
-    return this._requiresApproval(toolName, permissions);
-  }
-
   _clearPendingPermissionRequest(key) {
     const pending = this._pendingPermissionRequests.get(key);
     if (pending?.timer) clearTimeout(pending.timer);
+    pending?.abortSignal?.removeEventListener?.('abort', pending.abortListener);
     this._pendingPermissionRequests.delete(key);
+    const entry = pending?.msgID ? this._activeProcesses.get(pending.msgID) : null;
+    if (entry?.unmatchedPermissionRequests && pending?.requestId) {
+      entry.unmatchedPermissionRequests = entry.unmatchedPermissionRequests
+        .filter(item => item.requestId !== pending.requestId);
+    }
     return pending || null;
+  }
+
+  _toolIDMap(msgID) {
+    const entry = this._activeProcesses.get(msgID);
+    if (!entry) return null;
+    if (!entry.toolIDs) entry.toolIDs = new RuntimeToolIDMap();
+    return entry.toolIDs;
+  }
+
+  _appToolUseID(msgID, runtimeToolID, runtimeRequestID = '') {
+    return this._toolIDMap(msgID)?.appIDFor({ runtimeToolID, runtimeRequestID }) || '';
+  }
+
+  _takeUnmatchedToolUse(entry, toolName, toolInput = {}) {
+    const items = entry?.unmatchedToolUses;
+    if (!Array.isArray(items)) return null;
+    const normalizedName = String(toolName || '').toLowerCase();
+    const nameIndexes = items
+      .map((item, index) => ({ item, index }))
+      .filter(candidate => String(candidate.item.toolName || '').toLowerCase() === normalizedName);
+    const inputFingerprint = toolInputCorrelationFingerprint(toolInput);
+    const exact = nameIndexes.filter(candidate => (
+      inputFingerprint && candidate.item.inputFingerprint === inputFingerprint
+    ));
+    if (nameIndexes.length === 0) return null;
+    if (exact.length !== 1) {
+      return { ambiguous: true, candidateCount: nameIndexes.length, exactCount: exact.length };
+    }
+    return items.splice(exact[0].index, 1)[0];
+  }
+
+  _removeUnmatchedToolUse(entry, runtimeToolID) {
+    if (!Array.isArray(entry?.unmatchedToolUses) || !runtimeToolID) return;
+    entry.unmatchedToolUses = entry.unmatchedToolUses
+      .filter(item => item.runtimeToolID !== runtimeToolID);
+  }
+
+  _takeUnmatchedPermissionRequest(entry, toolName, toolInput = {}) {
+    const items = entry?.unmatchedPermissionRequests;
+    if (!Array.isArray(items)) return null;
+    const normalizedName = String(toolName || '').toLowerCase();
+    const nameIndexes = items
+      .map((item, index) => ({ item, index }))
+      .filter(candidate => String(candidate.item.toolName || '').toLowerCase() === normalizedName);
+    const inputFingerprint = toolInputCorrelationFingerprint(toolInput);
+    const exact = nameIndexes.filter(candidate => (
+      inputFingerprint && candidate.item.inputFingerprint === inputFingerprint
+    ));
+    if (nameIndexes.length === 0) return null;
+    if (exact.length !== 1) {
+      return { ambiguous: true, candidateCount: nameIndexes.length, exactCount: exact.length };
+    }
+    return items.splice(exact[0].index, 1)[0];
+  }
+
+  async _failPermissionCorrelation({
+    entry,
+    replyTo,
+    msgID,
+    sessionID,
+    runtimeRequestID = '',
+    toolName = '',
+    candidateCount = 0,
+    exactCount = 0,
+    sendStreamEnd = null,
+  }) {
+    if (!entry || !this._canEmitTurn(msgID, entry)) return;
+    const code = 'CLAUDE_PERMISSION_CORRELATION_AMBIGUOUS';
+    const error = 'Claude Code 权限请求缺少可唯一关联的 tool_use_id，Agent 已拒绝请求并安全终止本次回复。';
+
+    if (entry.protocolFailure) {
+      if (runtimeRequestID) {
+        await this._sendControlResponseCommitted(entry.proc, runtimeRequestID, {
+          behavior: 'deny',
+          message: 'Permission request correlation is ambiguous',
+        });
+      }
+      return;
+    }
+    entry.protocolFailure = true;
+    entry.lastControlRequest = {
+      requestId: runtimeRequestID,
+      toolName,
+      behavior: 'correlation_ambiguous',
+      at: Date.now(),
+    };
+
+    const pending = [...this._pendingPermissionRequests.values()]
+      .filter(item => item.msgID === msgID);
+    const runtimeRequestIDs = new Set([
+      runtimeRequestID,
+      ...pending.map(item => item.requestId),
+    ].filter(Boolean));
+    await Promise.all([...runtimeRequestIDs].map(requestID => (
+      this._sendControlResponseCommitted(entry.proc, requestID, {
+        behavior: 'deny',
+        message: 'Permission request correlation is ambiguous',
+      })
+    )));
+    if (!this._canEmitTurn(msgID, entry)) return;
+
+    const terminalCards = new Map();
+    for (const [runtimeToolID, meta] of entry.toolMeta || []) {
+      const appToolUseID = this._appToolUseID(msgID, runtimeToolID);
+      if (appToolUseID) {
+        terminalCards.set(appToolUseID, {
+          tool: meta?.toolName || toolName,
+          input: meta?.input || {},
+        });
+      }
+    }
+    for (const item of pending) {
+      if (item.toolUseID) {
+        terminalCards.set(item.toolUseID, {
+          tool: item.toolName || toolName,
+          input: item.toolInput || {},
+        });
+      }
+    }
+    this._settlePendingControlsForMessage(msgID, { reason: error, attemptDeny: false });
+
+    if (!this._canEmitTurn(msgID, entry)) return;
+    await Promise.all([...terminalCards].map(([appToolUseID, meta]) => (
+      this.imClient.sendCustomMessage(replyTo, 'agent_tool', {
+        msg_id: msgID,
+        session_id: sessionID,
+        request_id: entry.requestID || msgID,
+        trace_id: entry.traceID || '',
+        tool_use_id: appToolUseID,
+        tool: meta.tool,
+        input: meta.input,
+        state: 'failed',
+        requires_approval: false,
+        error_code: code,
+        output: error,
+      }).catch(() => {})
+    )));
+    if (!this._canEmitTurn(msgID, entry)) return;
+
+    logUploader.collect('ERROR', '[ChatTrace] permission_correlation_ambiguous', {
+      tag: 'ChatTrace',
+      request_id: entry.requestID || msgID,
+      trace_id: entry.traceID || '',
+      session_id: sessionID,
+      msg_id: msgID,
+      runtime_request_id: runtimeRequestID,
+      tool_name: toolName,
+      candidate_count: candidateCount,
+      exact_count: exactCount,
+      code,
+      critical: true,
+      flushSoon: true,
+    });
+
+    if (sendStreamEnd) {
+      await sendStreamEnd({ exit_code: 1, code, error, ...diagnosticFields(entry) }).catch(() => {});
+    } else {
+      const payload = enrichStreamEndPayload({
+        exit_code: 1,
+        code,
+        error,
+        ...diagnosticFields(entry),
+      }, entry);
+      await this.imClient.sendCustomMessage(replyTo, 'stream_end', {
+        msg_id: msgID,
+        session_id: sessionID,
+        request_id: entry.requestID || msgID,
+        ...payload,
+      }, streamEndPushOptions(payload, sessionID, replyTo)).catch(() => {});
+    }
+    try { killProcessGroup(entry.proc, 'SIGTERM'); } catch {}
+  }
+
+  _releaseToolIDs(entry) {
+    entry?.toolIDs?.clear();
+  }
+
+  _rememberTerminalToolApproval(pending, code, message) {
+    if (!this._onToolApprovalTerminal || !pending?.toolUseID) return;
+    this._onToolApprovalTerminal({
+      from: pending.replyTo || '',
+      sessionID: pending.sessionID || '',
+      toolUseID: pending.toolUseID,
+      result: controlRejected(code, message, false),
+    });
   }
 
   _writeToStdin(proc, msg) {
@@ -1020,8 +1279,9 @@ class ClaudeBridge {
       trace_id: entry?.traceID || '',
       session_id: pending?.sessionID || entry?.sessionID || '',
       msg_id: msgID,
-      control_request_id: pending?.requestId || '',
-      tool_use_id: pending?.toolUseID || '',
+      runtime_request_id: pending?.requestId || '',
+      app_tool_use_id: pending?.toolUseID || '',
+      runtime_tool_id: pending?.runtimeToolID || '',
       control_type: controlType,
       code: failure.code,
       error: reason,
@@ -1044,13 +1304,7 @@ class ClaudeBridge {
 
   _toolApprovalKeyCandidates(toolUseID) {
     const raw = String(toolUseID || '').trim();
-    if (!raw) return [];
-    const candidates = [raw];
-    if (raw.startsWith('msg-tool-')) candidates.push(raw.slice('msg-tool-'.length));
-    if (raw.startsWith('tool-')) candidates.push(raw.slice('tool-'.length));
-    if (!raw.startsWith('tool-')) candidates.push(`tool-${raw}`);
-    if (!raw.startsWith('msg-tool-')) candidates.push(`msg-tool-${raw}`);
-    return [...new Set(candidates.filter(Boolean))];
+    return raw ? [raw] : [];
   }
 
   _controlKey(sessionID, controlID) {
@@ -1162,46 +1416,29 @@ class ClaudeBridge {
         behavior: approved ? 'allow_sent' : 'deny_sent',
         at: Date.now(),
       };
+      logUploader.collect('INFO', '[ChatTrace] runtime_permission_response_committed', {
+        tag: 'ChatTrace',
+        request_id: entry.requestID || '',
+        trace_id: entry.traceID || '',
+        session_id: permReq.sessionID || '',
+        msg_id: permReq.msgID || '',
+        app_tool_use_id: permReq.toolUseID || '',
+        runtime_tool_id: permReq.runtimeToolID || '',
+        runtime_request_id: permReq.requestId || '',
+        approved,
+      });
       return controlAccepted();
     }
 
-    // Legacy bypass mode — kill process on deny
-    const pendingKey = this._findPendingApprovalKey(this._pendingToolApprovals, toolUseID, sessionID);
-    const pending = pendingKey ? this._pendingToolApprovals.get(pendingKey) : null;
-    if (!pending) return controlRejected('CONTROL_NOT_PENDING');
-
-    // Only the client who owns this session may approve/deny
-    if (pending.replyTo && pending.replyTo !== from) {
-      console.warn(`[Security] tool_approval rejected (legacy): ${from} is not the session owner (${pending.replyTo})`);
-      return controlRejected('CONTROL_SESSION_OWNER_MISMATCH');
-    }
-    if (sessionID && pending.sessionID && pending.sessionID !== sessionID) {
-      console.warn(`[Security] tool_approval rejected (legacy): session does not own tool_use_id=${toolUseID}`);
-      return controlRejected('CONTROL_SESSION_MISMATCH');
-    }
-
-    this._pendingToolApprovals.delete(pendingKey);
-
-    if (!approved) {
-      const entry = this._activeProcesses.get(pending.msgID);
-      if (entry) {
-        entry.lastTool = { ...(entry.lastTool || {}), state: 'denied_by_user', at: Date.now() };
-        killProcessGroup(entry.proc, 'SIGTERM');
-        if (pending.sendStreamEnd) {
-          pending.sendStreamEnd({ exit_code: 1, error: 'Tool execution denied by user' }).catch(() => {});
-        }
-      }
-    } else {
-      const entry = this._activeProcesses.get(pending.msgID);
-      if (entry) entry.lastTool = { ...(entry.lastTool || {}), state: 'approved_by_user', at: Date.now() };
-    }
-    return controlAccepted();
+    return controlRejected('CONTROL_NOT_PENDING');
   }
 
-  async resolveQuestionAnswer(toolUseID, answers, from, sessionID) {
+  async resolveQuestionAnswer(toolUseID, answers, from, sessionID, options = {}) {
     const questionKey = this._findPendingControlKey(this._pendingQuestionRequests, toolUseID, sessionID);
     const req = questionKey ? this._pendingQuestionRequests.get(questionKey) : null;
     if (!req) {
+      const terminalResult = this._terminalQuestionAnswerResult(toolUseID, from, sessionID);
+      if (terminalResult) return terminalResult;
       console.warn(`[Bridge] resolveQuestionAnswer: no pending question for tool_use_id=${toolUseID}`);
       return controlRejected('CONTROL_NOT_PENDING');
     }
@@ -1243,7 +1480,97 @@ class ClaudeBridge {
     }
     this._pendingQuestionRequests.delete(questionKey);
     if (req.timer) clearTimeout(req.timer);
+    this._rememberTerminalQuestion(req, 'resolved', 'QUESTION_ANSWER_RESOLVED');
+    this._sendQuestionStatus(req, 'resolved', {
+      reason_code: 'QUESTION_ANSWER_RESOLVED',
+      resolution: 'original_turn',
+      answer_request_id: options.requestID || '',
+    });
     return controlAccepted();
+  }
+
+  _pruneTerminalQuestions() {
+    const currentTime = Date.now();
+    for (const [key, terminal] of this._terminalQuestionRequests) {
+      if (terminal.expiresAt <= currentTime) this._terminalQuestionRequests.delete(key);
+    }
+    while (this._terminalQuestionRequests.size > 256) {
+      this._terminalQuestionRequests.delete(this._terminalQuestionRequests.keys().next().value);
+    }
+  }
+
+  _rememberTerminalQuestion(pending, status, reasonCode) {
+    if (!pending?.toolUseID || !pending?.sessionID) return;
+    this._pruneTerminalQuestions();
+    this._terminalQuestionRequests.set(this._controlKey(pending.sessionID, pending.toolUseID), {
+      toolUseID: pending.toolUseID,
+      sessionID: pending.sessionID,
+      replyTo: pending.replyTo,
+      questions: pending.questions || [],
+      permissions: pending.permissions || null,
+      turnRequestID: pending.turnRequestID || pending.msgID || '',
+      status,
+      reasonCode,
+      expiresAt: Date.now() + expiredQuestionTtlMs(),
+    });
+    this._pruneTerminalQuestions();
+  }
+
+  _terminalQuestion(toolUseID, sessionID) {
+    this._pruneTerminalQuestions();
+    const exact = this._terminalQuestionRequests.get(this._controlKey(sessionID, toolUseID));
+    if (exact) return exact;
+    for (const terminal of this._terminalQuestionRequests.values()) {
+      if (terminal.toolUseID === toolUseID) return terminal;
+    }
+    return null;
+  }
+
+  _terminalQuestionAnswerResult(toolUseID, from, sessionID) {
+    const terminal = this._terminalQuestion(toolUseID, sessionID);
+    if (!terminal) return null;
+    if (terminal.replyTo && terminal.replyTo !== from) {
+      console.warn(`[Security] terminal question_answer rejected: ${from} is not the session owner (${terminal.replyTo})`);
+      return controlRejected('CONTROL_SESSION_OWNER_MISMATCH');
+    }
+    if (terminal.sessionID !== sessionID) return controlRejected('CONTROL_SESSION_MISMATCH');
+    if (terminal.status === 'expired') {
+      return controlRejected(
+        'QUESTION_ANSWER_EXPIRED',
+        '原问题已超时，Agent 将把该答案作为同一会话的新消息继续处理。',
+        false,
+        {
+          question_status: 'expired',
+          fallback_action: 'start_new_turn',
+          expired_question: {
+            questions: terminal.questions,
+            permissions: terminal.permissions,
+            source_request_id: terminal.turnRequestID,
+          },
+        }
+      );
+    }
+    return controlRejected(
+      terminal.status === 'cancelled' ? 'QUESTION_CANCELLED' : 'CONTROL_ALREADY_RESOLVED',
+      terminal.status === 'cancelled'
+        ? '该问题已取消，不会再提交答案。'
+        : '该问题已经处理。',
+      false,
+      { question_status: terminal.status }
+    );
+  }
+
+  _sendQuestionStatus(pending, status, extra = {}) {
+    if (!pending?.replyTo || !pending?.toolUseID || !pending?.sessionID) return;
+    this.imClient.sendCustomMessage(pending.replyTo, 'question_status', {
+      session_id: pending.sessionID,
+      request_id: pending.turnRequestID || pending.msgID || '',
+      tool_use_id: pending.toolUseID,
+      status,
+      ...extra,
+    }).catch((error) => {
+      console.warn(`[Question] failed to send status=${status} tool_use_id=${pending.toolUseID}: ${error.message}`);
+    });
   }
 
   _settlePendingControlsForMessage(msgID, options = {}) {
@@ -1254,7 +1581,6 @@ class ClaudeBridge {
     const entry = this._activeProcesses.get(msgID);
     let permissions = 0;
     let questions = 0;
-    let legacyApprovals = 0;
 
     for (const [key, pending] of this._pendingPermissionRequests) {
       if (pending.msgID !== msgID) continue;
@@ -1264,6 +1590,12 @@ class ClaudeBridge {
           message: reason,
         });
       }
+      const cancelled = reason === 'Cancelled by user';
+      this._rememberTerminalToolApproval(
+        pending,
+        cancelled ? 'CONTROL_REQUEST_CANCELLED' : 'CONTROL_REQUEST_ENDED',
+        cancelled ? '该工具审批请求已取消。' : '该工具审批请求已经结束。'
+      );
       this._clearPendingPermissionRequest(key);
       permissions += 1;
     }
@@ -1278,16 +1610,20 @@ class ClaudeBridge {
       }
       if (pending.timer) clearTimeout(pending.timer);
       this._pendingQuestionRequests.delete(key);
+      const cancelled = reason === 'Cancelled by user';
+      this._rememberTerminalQuestion(
+        pending,
+        cancelled ? 'cancelled' : 'ended',
+        cancelled ? 'QUESTION_CANCELLED' : 'QUESTION_ENDED'
+      );
+      this._sendQuestionStatus(pending, cancelled ? 'cancelled' : 'ended', {
+        reason_code: cancelled ? 'QUESTION_CANCELLED' : 'QUESTION_ENDED',
+        resolution: 'none',
+      });
       questions += 1;
     }
 
-    for (const [key, pending] of this._pendingToolApprovals) {
-      if (pending.msgID !== msgID) continue;
-      this._pendingToolApprovals.delete(key);
-      legacyApprovals += 1;
-    }
-
-    if (permissions || questions || legacyApprovals) {
+    if (permissions || questions) {
       logUploader.collect('INFO', '[ControlRoute] settled pending controls', {
         tag: 'ControlRoute',
         msg_id: msgID,
@@ -1296,10 +1632,9 @@ class ClaudeBridge {
         reason,
         permissions,
         questions,
-        legacy_approvals: legacyApprovals,
       });
     }
-    return { permissions, questions, legacyApprovals };
+    return { permissions, questions };
   }
 
   async _handlePermissionRequest(event, replyTo, msgID, sessionID, cwd, workspaceRestricted, permissions, sendStreamEnd = null) {
@@ -1307,10 +1642,9 @@ class ClaudeBridge {
     const requestId = event.request_id || req.request_id;
     const toolName = req.tool_name;
     const toolInput = req.tool_input || req.input || {};
-    const policy = classifyToolPolicy(toolName, toolInput, cwd);
 
     const entry = this._activeProcesses.get(msgID);
-    if (!entry) return;
+    if (!this._canEmitTurn(msgID, entry)) return;
     entry.lastControlRequest = {
       requestId,
       toolName: toolName || '',
@@ -1318,7 +1652,10 @@ class ClaudeBridge {
       at: Date.now(),
     };
     if (!requestId) {
-      console.error('[Bridge] Permission request missing request_id:', JSON.stringify(event).slice(0, 300));
+      console.error(
+        `[Bridge] Permission request missing request_id: subtype=${String(req.subtype || '')} `
+        + `tool=${String(toolName || '')} runtime_tool_id=${String(req.tool_use_id || toolInput.tool_use_id || '')}`
+      );
       logUploader.collect('ERROR', '[ChatTrace] control_request_missing_id', {
         tag: 'ChatTrace',
         request_id: entry.requestID || msgID,
@@ -1354,123 +1691,71 @@ class ClaudeBridge {
         toolUseID,
         controlRequestID: requestId,
         questions: toolInput.questions || req.questions || [],
-      }, replyTo, msgID, sessionID, sendStreamEnd, entry.requestID || msgID);
+      }, replyTo, msgID, sessionID, sendStreamEnd, entry.requestID || msgID, permissions);
       return;
     }
 
-    // Workspace restriction check
-    if (workspaceRestricted && cwd) {
-      const validation = await this._validateToolWorkspace(toolName, toolInput, cwd);
-      if (!validation.ok) {
-        const toolUseID = req.tool_use_id || toolInput.tool_use_id || requestId;
-        this._sendControlResponse(entry.proc, requestId, {
-          behavior: 'deny',
-          code: validation.code,
-          message: validation.message,
-        });
-        this.imClient.sendCustomMessage(replyTo, 'agent_tool', {
-          msg_id: msgID, session_id: sessionID,
-          request_id: entry.requestID || msgID,
-          trace_id: entry.traceID || '',
-          traceId: entry.traceID || '',
-          tool: toolName, input: toolInput,
-          tool_use_id: toolUseID,
-          state: 'denied',
-          workspace_violation: validation.workspaceViolation,
-          workspace_error_code: validation.code,
-          tool_category: 'high_risk',
-          risk_level: 'blocked',
-          approval_reason: validation.workspaceViolation
-            ? '工具路径超出工作区限制，Agent 已直接拒绝'
-            : 'Bash 语法无法可靠证明受工作区约束，Agent 已安全拒绝',
-        }).catch(() => {});
-        return;
-      }
-    }
-
-    // Auto-allowed by session permissions
-    if (!this._requiresApprovalForTool(toolName, toolInput, permissions, cwd)) {
-      this._sendControlResponse(entry.proc, requestId, { behavior: 'allow' });
-      entry.lastControlRequest = {
-        requestId,
-      toolName: toolName || '',
-      behavior: toolName === 'Bash' && isSafeReadOnlyBashCommand(toolInput?.command, cwd) ? 'auto_allow_readonly_bash' : 'allow',
-      at: Date.now(),
-    };
-      logUploader.collect('INFO', '[ChatTrace] control_response_sent', {
-        tag: 'ChatTrace',
-        request_id: entry.requestID || msgID,
-        session_id: sessionID,
-        msg_id: msgID,
-        control_request_id: requestId,
-        control_subtype: req.subtype || '',
-        tool_name: toolName || '',
-        control_response_behavior: entry.lastControlRequest.behavior,
+    if (entry.protocolFailure) {
+      await this._sendControlResponseCommitted(entry.proc, requestId, {
+        behavior: 'deny',
+        message: 'Permission request correlation is ambiguous',
       });
       return;
     }
 
-    // Needs client confirmation — map control request_id to assistant's block.id
-    const queue = this._toolUseBlockQueue.get(msgID) || [];
-    const blockId = queue.shift();
-    if (queue.length === 0) this._toolUseBlockQueue.delete(msgID);
-    else this._toolUseBlockQueue.set(msgID, queue);
-
-    const clientKey = blockId || requestId;
+    // Runtime asked, so Agent must ask the App. It does not reinterpret the
+    // command, path, risk, or App preference at this point.
+    let runtimeToolID = req.tool_use_id || toolInput.tool_use_id || '';
+    if (runtimeToolID) {
+      this._removeUnmatchedToolUse(entry, runtimeToolID);
+    } else {
+      const unmatchedTool = this._takeUnmatchedToolUse(entry, toolName, toolInput);
+      if (unmatchedTool?.ambiguous) {
+        await this._failPermissionCorrelation({
+          entry,
+          replyTo,
+          msgID,
+          sessionID,
+          runtimeRequestID: requestId,
+          toolName,
+          candidateCount: unmatchedTool.candidateCount,
+          exactCount: unmatchedTool.exactCount,
+          sendStreamEnd,
+        });
+        return;
+      }
+      if (!this._canEmitTurn(msgID, entry)) return;
+      runtimeToolID = unmatchedTool?.runtimeToolID || '';
+    }
+    if (!runtimeToolID) {
+      await this._failPermissionCorrelation({
+        entry,
+        replyTo,
+        msgID,
+        sessionID,
+        runtimeRequestID: requestId,
+        toolName,
+        candidateCount: 0,
+        exactCount: 0,
+        sendStreamEnd,
+      });
+      return;
+    }
+    if (!this._canEmitTurn(msgID, entry)) return;
+    const clientKey = this._appToolUseID(msgID, runtimeToolID, requestId);
     const pendingKey = this._controlKey(sessionID, clientKey);
-    const approvalTimeoutMs = toolApprovalTimeoutMs();
-    const expiresAt = Date.now() + approvalTimeoutMs;
     const pendingRequest = {
       requestId,
       toolUseID: clientKey,
+      runtimeToolID,
       toolName,
+      toolInput,
       msgID,
       replyTo,
       sessionID,
-      timer: null,
     };
+    if (!this._canEmitTurn(msgID, entry)) return;
     this._pendingPermissionRequests.set(pendingKey, pendingRequest);
-    const startApprovalTimer = () => setTimeout(() => {
-      const pending = this._clearPendingPermissionRequest(pendingKey);
-      if (!pending) return;
-      const active = this._activeProcesses.get(msgID);
-      if (active) {
-        active.lastControlRequest = {
-          requestId,
-          toolName: toolName || '',
-          behavior: 'approval_timeout',
-          at: Date.now(),
-        };
-        active.lastTool = { ...(active.lastTool || {}), state: 'approval_timeout', at: Date.now() };
-      }
-      const error = `等待工具授权超过 ${Math.round(approvalTimeoutMs / 1000)} 秒，已中止本次回复。${diagnosticSuffix(active)}`;
-      this._sendControlResponse(entry.proc, requestId, {
-        behavior: 'deny',
-        message: 'Tool approval timeout',
-      });
-      if (sendStreamEnd) {
-        sendStreamEnd({
-          exit_code: 1,
-          code: 'TOOL_APPROVAL_TIMEOUT',
-          error,
-          ...diagnosticFields(active),
-        }).catch(() => {});
-      } else {
-        const payload = enrichStreamEndPayload({
-          exit_code: 1,
-          code: 'TOOL_APPROVAL_TIMEOUT',
-          error,
-          ...diagnosticFields(active),
-        }, active);
-        this.imClient.sendCustomMessage(replyTo, 'stream_end', {
-          msg_id: msgID,
-          session_id: sessionID,
-          request_id: entry.requestID || msgID,
-          ...payload,
-        }, streamEndPushOptions(payload, sessionID, replyTo)).catch(() => {});
-      }
-      try { killProcessGroup(entry.proc, 'SIGTERM'); } catch {}
-    }, approvalTimeoutMs);
     entry.lastControlRequest = {
       requestId,
       toolName: toolName || '',
@@ -1479,16 +1764,30 @@ class ClaudeBridge {
     };
 
     try {
+      if (!this._canEmitTurn(msgID, entry)) {
+        this._clearPendingPermissionRequest(pendingKey);
+        return;
+      }
       await this.imClient.sendCustomMessage(replyTo, 'agent_tool', {
         msg_id: msgID, session_id: sessionID,
         request_id: entry.requestID || msgID,
+        trace_id: entry.traceID || '',
+        traceId: entry.traceID || '',
         tool: toolName, input: toolInput,
         tool_use_id: clientKey,
         state: 'pending', requires_approval: true,
-        tool_category: policy.toolCategory,
-        risk_level: policy.riskLevel,
-        approval_reason: policy.approvalReason,
-        expires_at: expiresAt,
+      });
+      if (!this._canEmitTurn(msgID, entry)) return;
+      logUploader.collect('INFO', '[ChatTrace] runtime_permission_forwarded', {
+        tag: 'ChatTrace',
+        request_id: entry.requestID || msgID,
+        trace_id: entry.traceID || '',
+        session_id: sessionID,
+        msg_id: msgID,
+        app_tool_use_id: clientKey,
+        runtime_tool_id: runtimeToolID,
+        runtime_request_id: requestId,
+        tool_name: toolName || '',
       });
     } catch (error) {
       const pending = this._clearPendingPermissionRequest(pendingKey);
@@ -1530,13 +1829,6 @@ class ClaudeBridge {
       }
       try { killProcessGroup(entry.proc, 'SIGTERM'); } catch {}
       return;
-    }
-
-    const currentPending = this._pendingPermissionRequests.get(pendingKey);
-    if (currentPending === pendingRequest) {
-      const timer = startApprovalTimer();
-      if (typeof timer.unref === 'function') timer.unref();
-      currentPending.timer = timer;
     }
   }
 
@@ -1617,9 +1909,21 @@ class ClaudeBridge {
       from: from || '',
       queued_cancelled: cancelledQueued,
     });
-    found.entry.cancelled = true;
+    const protocolOutcomeFixed = !!found.entry.protocolTerminalSeen;
+    if (!protocolOutcomeFixed) found.entry.cancelled = true;
     if (found.entry.kind === 'compact' && typeof found.entry.requestTermination === 'function') {
       found.entry.requestTermination('SIGTERM');
+    } else if (typeof found.entry.requestTermination === 'function') {
+      found.entry.stdinCloseReason = found.entry.stdinCloseReason || 'user_stop';
+      if (!protocolOutcomeFixed && typeof found.entry.sendStreamEnd === 'function') {
+        void found.entry.sendStreamEnd({
+          exit_code: 1,
+          final_state: 'cancelled',
+          code: 'CLAUDE_CANCELLED',
+          error: 'Claude 本次回复已取消。',
+        });
+      }
+      found.entry.requestTermination('user_cancel', 'SIGTERM');
     } else {
       try { killProcessGroup(found.entry.proc, 'SIGTERM'); } catch {}
     }
@@ -1673,6 +1977,7 @@ class ClaudeBridge {
     const requestID = options.requestId || msgID;
     const traceID = options.traceId || getTraceId() || requestID;
     const queuedAt = Date.now();
+    let handedOffTerminalReceipt = null;
     if (!cwd) {
       const error = '会话缺少工作区路径，Agent 已拒绝执行以避免串会话。';
       console.warn(`[Bridge] Rejecting user_text without cwd session=${sessionID} request=${requestID}`);
@@ -1789,10 +2094,12 @@ class ClaudeBridge {
           critical: true,
           flushSoon: true,
         });
-        const firstExitCode = await this._spawnClaude(msgID, replyTo, content, sessionID, {
+        const firstExitCode = await this._spawnWithUsage(msgID, replyTo, content, sessionID, {
+          usageMetadata: options.usageMetadata,
           cwd, claudeSessionId, images, onClaudeSessionId, onResumeFailed, onSessionTitle,
           workspaceRestricted, permissions, clientHistory, requestId: requestID, traceId: traceID,
           suppressResumeFailureStreamEnd: !!claudeSessionId,
+          onTerminalReceipt: receipt => { handedOffTerminalReceipt = receipt; },
         });
         if (
           firstExitCode !== 0
@@ -1818,7 +2125,8 @@ class ClaudeBridge {
             critical: true,
             flushSoon: true,
           });
-          return this._spawnClaude(msgID, replyTo, content, sessionID, {
+          return this._spawnWithUsage(msgID, replyTo, content, sessionID, {
+            usageMetadata: options.usageMetadata,
             cwd,
             claudeSessionId: null,
             images,
@@ -1830,6 +2138,7 @@ class ClaudeBridge {
             clientHistory,
             requestId: requestID,
             traceId: traceID,
+            onTerminalReceipt: receipt => { handedOffTerminalReceipt = receipt; },
           });
         }
         return firstExitCode;
@@ -1839,6 +2148,27 @@ class ClaudeBridge {
     try {
       await this._queue.enqueue(sessionID, taskFn, { requestID: requestID });
     } catch (err) {
+      const terminalReceipt = handedOffTerminalReceipt
+        || this._getTerminalReceipt(msgID, sessionID, requestID);
+      if (
+        terminalReceipt
+        && terminalReceipt.msgID === msgID
+        && terminalReceipt.sessionID === sessionID
+        && terminalReceipt.requestID === requestID
+      ) {
+        logUploader.collect('WARN', '[ChatTrace] outer_catch_terminal_already_settled', {
+          tag: 'ChatTrace',
+          request_id: requestID,
+          trace_id: traceID,
+          session_id: sessionID,
+          msg_id: msgID,
+          error: err?.message || '',
+          delivery_state: terminalReceipt.deliveryState || '',
+          critical: true,
+          flushSoon: true,
+        });
+        return;
+      }
       const cancelled = err?.code === QUEUE_CANCELLED;
       const errorMessage = cancelled ? 'Claude 本次回复已取消。' : err.message;
       if (!cancelled) console.error('[Bridge] Queue error:', err.message, err.stack);
@@ -1905,11 +2235,16 @@ class ClaudeBridge {
     const claudeCommand = resolveClaudeCommand();
     const claudeSpawnCommand = claudeCommand;
     const claudeEnv = applyGlmProxyClaudeEnv({ ...process.env });
+    const usageRun = require('./usage-collector').startUsageRun(this._usageStore, {
+      runtime: 'claude_code', owner: replyTo, cwd, sessionID, runtimeSessionId: claudeSessionId, requestId: requestID,
+    });
+    usageRun?.configure(claudeEnv);
     return new Promise((resolve) => {
       const args = [
         '--output-format', 'stream-json', '--verbose',
         '--input-format', 'stream-json', '--permission-prompt-tool', 'stdio',
         '--resume', claudeSessionId,
+        ...(usageRun ? ['--include-partial-messages'] : []),
       ];
       const spawnArgs = applyGlmProxyClaudeArgs(args, claudeEnv);
       let proc;
@@ -1932,6 +2267,7 @@ class ClaudeBridge {
         requestID,
         traceID: traceId,
         kind: 'compact',
+        adapter: 'cli',
         cancelled: false,
       };
 
@@ -1989,6 +2325,7 @@ class ClaudeBridge {
       const finish = async (payload, { terminate = false, signal = 'SIGTERM', code = 0 } = {}) => {
         if (completed) return;
         completed = true;
+        usageRun?.finish(activeEntry.cancelled ? 'interrupted' : payload.success ? 'succeeded' : 'failed');
         if (terminate) {
           requestTermination(signal);
         }
@@ -2129,6 +2466,7 @@ class ClaudeBridge {
           return;
         }
 
+        usageRun?.observe(event);
         if (event.type === 'assistant' && Array.isArray(event.message?.content)) {
           for (const block of event.message.content) {
             if (block.type === 'text' && block.text) summary += block.text;
@@ -2202,6 +2540,23 @@ class ClaudeBridge {
     });
   }
 
+  async _spawnWithUsage(msgID, replyTo, content, sessionID, options = {}) {
+    const usageRun = require('./usage-collector').startUsageRun(this._usageStore, {
+      runtime: 'claude_code', owner: replyTo, cwd: options.cwd, sessionID,
+      runtimeSessionId: options.claudeSessionId, requestId: options.requestId,
+      taskID: options.usageMetadata?.task_id, taskCategory: options.usageMetadata?.task_category,
+    });
+    let status = 'failed';
+    try {
+      const result = await this._spawnClaude(msgID, replyTo, content, sessionID, { ...options, usageRun });
+      status = result === 0 ? 'succeeded' : 'failed';
+      return result;
+    } finally {
+      await require('./usage-backfill').backfillRun(usageRun);
+      usageRun?.finish(usageRun.outcome || status);
+    }
+  }
+
   async _spawnClaude(msgID, replyTo, content, sessionID, options = {}) {
     const preparedImageBlocks = [];
     for (const imgPath of Array.isArray(options.images) ? options.images : []) {
@@ -2224,18 +2579,23 @@ class ClaudeBridge {
     const resolvedClaudeSpawnCommand = resolvedClaudeCommandPath || resolvedClaudeCommand;
     const resolvedClaudeVersion = '';
     const resolvedClaudeEnv = applyGlmProxyClaudeEnv({ ...process.env });
+    options.usageRun?.configure(resolvedClaudeEnv);
     return new Promise((resolve, reject) => {
-    const { cwd, claudeSessionId, images = [], onClaudeSessionId, onResumeFailed, onSessionTitle, workspaceRestricted = false, permissions = null, clientHistory = [], requestId = msgID, traceId = getTraceId() || requestId } = options;
+    const { cwd, claudeSessionId, images = [], onClaudeSessionId, onResumeFailed, onSessionTitle, onTerminalReceipt, workspaceRestricted = false, permissions = null, clientHistory = [], requestId = msgID, traceId = getTraceId() || requestId } = options;
     const spawnStartedAt = Date.now();
     const { hasImages, usePermissionControl, useStreamInput } = this._resolveClaudeInputMode(images, permissions);
+    const permissionProfile = buildRuntimePermissionProfile(permissions, 'claude-code-cli');
     const args = [
       '--output-format', 'stream-json',
       '--verbose',
+      ...(options.usageRun ? ['--include-partial-messages'] : []),
     ];
     if (useStreamInput) {
       args.push('--input-format', 'stream-json');
       if (usePermissionControl) {
         args.push('--permission-prompt-tool', 'stdio');
+        args.push('--permission-mode', permissionProfile.permissionMode || 'default');
+        if (permissionProfile.settings) args.push('--settings', JSON.stringify(permissionProfile.settings));
       } else {
         args.push('--dangerously-skip-permissions');
       }
@@ -2259,10 +2619,6 @@ class ClaudeBridge {
         flushSoon: true,
       });
     }
-    if (workspaceRestricted && cwd) {
-      safeContent = `[System: You are restricted to working ONLY within the directory ${cwd}. Do not read, write, or access files outside this directory.]\n\n${safeContent}`;
-    }
-
     const claudeCommand = resolvedClaudeCommand;
     const claudeCommandPath = resolvedClaudeCommandPath;
     const claudeSpawnCommand = resolvedClaudeSpawnCommand;
@@ -2314,39 +2670,72 @@ class ClaudeBridge {
       flushSoon: true,
     });
 
-    let streamEndSent = false;
-    const sendStreamEnd = async (payload) => {
-      if (streamEndSent) return;
-      streamEndSent = true;
-      const activeEntry = this._activeProcesses.get(msgID);
-      const enrichedPayload = {
-        ...enrichStreamEndPayload(payload || {}, activeEntry),
-      };
-      const exitCode = enrichedPayload?.exit_code;
-      logUploader.collect(exitCode === 0 ? 'INFO' : 'WARN', '[ChatTrace] stream_end_sending', {
-        tag: 'ChatTrace',
-        request_id: requestId,
-        trace_id: traceId,
-        session_id: sessionID,
-        msg_id: msgID,
-        exit_code: exitCode,
-        error: enrichedPayload?.error,
-        segment_id: enrichedPayload?.segment_id || '',
-        phase: enrichedPayload?.phase || '',
-        final_state: enrichedPayload.final_state,
-        claude_code_version: enrichedPayload.claude_code_version,
-        adapter_profile: enrichedPayload.adapter_profile,
-        critical: true,
-        flushSoon: true,
+    let activeEntry = null;
+    let scheduleProcessExitCleanup = () => {};
+    const claimTerminal = (payload, source = 'unknown') => {
+      const entry = activeEntry || this._activeProcesses.get(msgID);
+      if (!entry) return null;
+      if (entry.terminalSettlement) return entry.terminalSettlement;
+      const requestedOutcome = payload?.exit_code === 0 ? 'success' : 'failure';
+      const protocolOutcome = entry.protocolTerminalSeen
+        ? (entry.protocolTerminalKind === 'result' ? 'success' : 'failure')
+        : '';
+      if (protocolOutcome && requestedOutcome !== protocolOutcome) {
+        logUploader.collect('WARN', '[ChatTrace] terminal_outcome_override_blocked', {
+          tag: 'ChatTrace',
+          request_id: requestId,
+          trace_id: traceId,
+          session_id: sessionID,
+          msg_id: msgID,
+          protocol_outcome: protocolOutcome,
+          requested_outcome: requestedOutcome,
+          source,
+          critical: true,
+          flushSoon: true,
+        });
+        return null;
+      }
+      const enrichedPayload = Object.freeze({
+        ...enrichStreamEndPayload(payload || {}, entry),
       });
-      try {
-        await this.imClient.sendCustomMessage(
-          replyTo,
-          'stream_end',
-          { msg_id: msgID, session_id: sessionID, request_id: requestId, ...enrichedPayload },
-          streamEndPushOptions(enrichedPayload, sessionID, replyTo)
-        );
-        logUploader.collect(exitCode === 0 ? 'INFO' : 'WARN', '[ChatTrace] stream_end_sent', {
+      entry.terminalSettlement = {
+        outcome: enrichedPayload.exit_code === 0 ? 'success' : 'failure',
+        payload: enrichedPayload,
+        source,
+        deliveryState: 'not_started',
+        attemptCount: 0,
+        attemptPromise: null,
+        claimedAt: Date.now(),
+      };
+      if (enrichedPayload.exit_code !== 0) {
+        entry.acceptRuntimeEvents = false;
+        entry.stdinCloseReason = entry.stdinCloseReason || 'failure_cleanup';
+        this._settlePendingControlsForMessage(msgID, {
+          reason: enrichedPayload.error || enrichedPayload.code || 'Claude turn failed',
+          attemptDeny: false,
+        });
+      }
+      return entry.terminalSettlement;
+    };
+    const sendStreamEnd = async (payload) => {
+      const settlement = claimTerminal(payload, 'send_stream_end');
+      if (!settlement) return { status: 'missing_active_turn' };
+      if (settlement.attemptPromise) return settlement.attemptPromise;
+      const enrichedPayload = settlement.payload;
+      const exitCode = enrichedPayload?.exit_code;
+      const deadlineMs = envMs('CHATCC_CLAUDE_TERMINAL_SEND_GRACE_MS', 2000);
+      const maxAttempts = 2;
+      const transportPayload = Object.freeze({
+        msg_id: msgID,
+        session_id: sessionID,
+        request_id: requestId,
+        ...enrichedPayload,
+      });
+      const pushOptions = streamEndPushOptions(enrichedPayload, sessionID, replyTo);
+      const deliverAttempt = async (attempt) => {
+        settlement.attemptCount = attempt;
+        settlement.deliveryState = 'in_flight';
+        logUploader.collect(exitCode === 0 ? 'INFO' : 'WARN', '[ChatTrace] stream_end_sending', {
           tag: 'ChatTrace',
           request_id: requestId,
           trace_id: traceId,
@@ -2359,27 +2748,112 @@ class ClaudeBridge {
           final_state: enrichedPayload.final_state,
           claude_code_version: enrichedPayload.claude_code_version,
           adapter_profile: enrichedPayload.adapter_profile,
+          attempt,
+          max_attempts: maxAttempts,
           critical: true,
           flushSoon: true,
         });
-      } catch (err) {
-        logUploader.collect('ERROR', '[ChatTrace] stream_end_failed', {
-          tag: 'ChatTrace',
-          request_id: requestId,
-          trace_id: traceId,
-          session_id: sessionID,
-          msg_id: msgID,
-          exit_code: exitCode,
-          error: err.message,
-          critical: true,
-          flushSoon: true,
+        const delivery = Promise.resolve().then(() => this.imClient.sendCustomMessage(
+          replyTo,
+          'stream_end',
+          transportPayload,
+          pushOptions
+        ));
+        delivery.then(() => {
+          settlement.deliveryState = 'delivered';
+          if (settlement.receipt) settlement.receipt.deliveryState = 'delivered';
+          logUploader.collect(exitCode === 0 ? 'INFO' : 'WARN', '[ChatTrace] stream_end_sent', {
+            tag: 'ChatTrace',
+            request_id: requestId,
+            trace_id: traceId,
+            session_id: sessionID,
+            msg_id: msgID,
+            exit_code: exitCode,
+            error: enrichedPayload?.error,
+            segment_id: enrichedPayload?.segment_id || '',
+            phase: enrichedPayload?.phase || '',
+            final_state: enrichedPayload.final_state,
+            claude_code_version: enrichedPayload.claude_code_version,
+            adapter_profile: enrichedPayload.adapter_profile,
+            attempt,
+            max_attempts: maxAttempts,
+            critical: true,
+            flushSoon: true,
+          });
+        }, (err) => {
+          if (settlement.deliveryState !== 'delivered' && settlement.attemptCount === attempt) {
+            settlement.deliveryState = 'failed';
+            if (settlement.receipt) settlement.receipt.deliveryState = 'failed';
+          }
+          logUploader.collect('ERROR', '[ChatTrace] stream_end_failed', {
+            tag: 'ChatTrace',
+            request_id: requestId,
+            trace_id: traceId,
+            session_id: sessionID,
+            msg_id: msgID,
+            exit_code: exitCode,
+            error: err.message,
+            attempt,
+            max_attempts: maxAttempts,
+            critical: true,
+            flushSoon: true,
+          });
         });
-        throw err;
-      }
+        const result = await settleWithin(delivery, deadlineMs);
+        if (
+          result.status === 'timeout'
+          && settlement.deliveryState !== 'delivered'
+          && settlement.attemptCount === attempt
+        ) {
+          settlement.deliveryState = 'unknown_timeout';
+          if (settlement.receipt) settlement.receipt.deliveryState = 'unknown_timeout';
+          logUploader.collect('WARN', '[ChatTrace] stream_end_delivery_unknown', {
+            tag: 'ChatTrace',
+            request_id: requestId,
+            trace_id: traceId,
+            session_id: sessionID,
+            msg_id: msgID,
+            deadline_ms: deadlineMs,
+            attempt,
+            max_attempts: maxAttempts,
+            critical: true,
+            flushSoon: true,
+          });
+        }
+        return result;
+      };
+      settlement.attemptPromise = (async () => {
+        let result = null;
+        for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+          result = await deliverAttempt(attempt);
+          if (result.status === 'fulfilled' || settlement.deliveryState === 'delivered') {
+            return result;
+          }
+          if (attempt < maxAttempts) {
+            logUploader.collect('WARN', '[ChatTrace] stream_end_retrying', {
+              tag: 'ChatTrace',
+              request_id: requestId,
+              trace_id: traceId,
+              session_id: sessionID,
+              msg_id: msgID,
+              previous_status: result.status,
+              next_attempt: attempt + 1,
+              max_attempts: maxAttempts,
+              critical: true,
+              flushSoon: true,
+            });
+          }
+        }
+        return result;
+      })();
+      scheduleProcessExitCleanup('terminal_settlement');
+      return settlement.attemptPromise;
     };
 
-    this._activeProcesses.set(msgID, {
+    activeEntry = {
+      msgID,
       proc,
+      replyTo,
       sessionID,
       requestID: requestId,
       traceID: traceId,
@@ -2387,6 +2861,18 @@ class ClaudeBridge {
       workspaceRestricted,
       usePermissionControl,
       sendStreamEnd,
+      adapter: 'cli',
+      startedAt: spawnStartedAt,
+      acceptRuntimeEvents: true,
+      protocolTerminalSeen: false,
+      protocolTerminalKind: '',
+      protocolTerminalText: '',
+      protocolTerminalError: '',
+      processExitSeen: false,
+      processCloseSeen: false,
+      processError: null,
+      stdinCloseReason: '',
+      terminalSettlement: null,
       finalResultText: '',
       textSinceLastTool: false,
       textSegmentIndex: 1,
@@ -2397,6 +2883,8 @@ class ClaudeBridge {
       lastTool: null,
       lastToolResult: null,
       lastControlRequest: null,
+      toolIDs: new RuntimeToolIDMap(),
+      toolMeta: new Map(),
       routeDiagnostics: routeDiag,
       replyState: createReplyState({ requestID: requestId, msgID, sessionID }),
       runtimeMetadata: {
@@ -2408,7 +2896,79 @@ class ClaudeBridge {
         node_version: process.version,
         platform: os.platform(),
       },
-    });
+    };
+    this._activeProcesses.set(msgID, activeEntry);
+
+    const recordStreamLifecycle = (level, channel, event, error = null) => {
+      logUploader.collect(level, '[ChatTrace] claude_stream_lifecycle', {
+        tag: 'ChatTrace',
+        request_id: requestId,
+        trace_id: traceId,
+        session_id: sessionID,
+        msg_id: msgID,
+        pid: proc.pid || '',
+        channel,
+        event,
+        fd: bestEffortStreamFD(proc[channel]),
+        close_reason: channel === 'stdin' && event !== 'created'
+          ? activeEntry.stdinCloseReason || 'unexpected'
+          : '',
+        error: error?.message || '',
+        critical: true,
+        flushSoon: true,
+      });
+    };
+    for (const channel of ['stdin', 'stdout', 'stderr']) {
+      recordStreamLifecycle('INFO', channel, 'created');
+    }
+
+    let transportGraceTimer = null;
+    let exitGraceTimer = null;
+    let killGraceTimer = null;
+    const clearLifecycleTimers = () => {
+      if (transportGraceTimer) clearTimeout(transportGraceTimer);
+      if (exitGraceTimer) clearTimeout(exitGraceTimer);
+      if (killGraceTimer) clearTimeout(killGraceTimer);
+      transportGraceTimer = null;
+      exitGraceTimer = null;
+      killGraceTimer = null;
+    };
+    const endStdin = (reason) => {
+      if (!proc.stdin?.writable) return false;
+      activeEntry.stdinCloseReason = reason;
+      recordStreamLifecycle('INFO', 'stdin', 'agent_end');
+      try {
+        proc.stdin.end();
+        return true;
+      } catch (error) {
+        recordStreamLifecycle('WARN', 'stdin', 'agent_end_error', error);
+        return false;
+      }
+    };
+    const requestTermination = (reason, signal = 'SIGTERM') => {
+      if (activeEntry.processCloseSeen) return;
+      activeEntry.cleanupReason = activeEntry.cleanupReason || reason;
+      activeEntry.stdinCloseReason = activeEntry.stdinCloseReason || 'failure_cleanup';
+      try { killProcessGroup(proc, signal); } catch {}
+      if (signal === 'SIGKILL' || killGraceTimer) return;
+      const killGraceMs = envMs('CHATCC_CLAUDE_KILL_GRACE_MS', 2000);
+      killGraceTimer = setTimeout(() => {
+        if (activeEntry.processCloseSeen) return;
+        try { killProcessGroup(proc, 'SIGKILL'); } catch {}
+      }, killGraceMs);
+      killGraceTimer.unref?.();
+    };
+    scheduleProcessExitCleanup = (reason) => {
+      if (activeEntry.processExitSeen || activeEntry.processCloseSeen || exitGraceTimer || killGraceTimer) return;
+      const exitGraceMs = envMs('CHATCC_CLAUDE_PROCESS_EXIT_GRACE_MS', 2000);
+      exitGraceTimer = setTimeout(() => {
+        if (activeEntry.processCloseSeen) return;
+        requestTermination(reason, 'SIGTERM');
+      }, exitGraceMs);
+      exitGraceTimer.unref?.();
+    };
+    activeEntry.requestTermination = requestTermination;
+    activeEntry.endStdin = endStdin;
 
     // In stream-json input mode, send the user message via stdin after spawn.
     // Build content blocks: text first, then images as image media blocks.
@@ -2419,14 +2979,15 @@ class ClaudeBridge {
         message: { role: 'user', content: contentBlocks },
       });
       if (!usePermissionControl && proc.stdin?.writable) {
-        try { proc.stdin.end(); } catch {}
+        endStdin('prompt_complete');
       }
     } else if (proc.stdin?.writable) {
-      try { proc.stdin.end(); } catch {}
+      endStdin('prompt_complete');
     }
 
     const streamBuffer = new StreamBuffer(async (delta, meta = null) => {
       const entry = this._activeProcesses.get(msgID);
+      if (!entry?.acceptRuntimeEvents) return;
       const segmentID = meta?.segment_id || entry?.currentTextSegmentID || msgID;
       if (entry && segmentID && !entry.loggedTextSegments?.has(segmentID)) {
         entry.loggedTextSegments.add(segmentID);
@@ -2461,10 +3022,33 @@ class ClaudeBridge {
       if (!line.trim()) return;
       const event = this._parseClaudeEventLine(line, { requestId, traceId, sessionID, msgID });
       if (!event) return;
+      options.usageRun?.observe(event);
       const active = this._activeProcesses.get(msgID);
       if (active) {
         active.lastClaudeEvent = summarizeClaudeEvent(event);
         active.lastEventAt = Date.now();
+        if (!active.protocolTerminalSeen && (event.type === 'result' || event.type === 'error')) {
+          const rawResult = typeof event.result === 'string' ? event.result : '';
+          const resultFailed = event.type === 'error'
+            || event.is_error === true
+            || isClaudeResultError(rawResult);
+          active.protocolTerminalSeen = true;
+          active.protocolTerminalKind = resultFailed ? 'error' : 'result';
+          active.protocolTerminalText = resultFailed ? '' : rawResult;
+          active.protocolTerminalError = resultFailed
+            ? normalizeClaudeError(event.error || event.message || rawResult || 'Claude runtime error')
+            : '';
+          active.stdinCloseReason = active.stdinCloseReason || 'protocol_terminal';
+          if (resultFailed) {
+            void sendStreamEnd({
+              exit_code: 1,
+              code: 'CLAUDE_RUNTIME_ERROR',
+              error: active.protocolTerminalError || 'Claude runtime error',
+              ...diagnosticFields(active),
+            });
+          }
+          scheduleProcessExitCleanup('protocol_terminal');
+        }
       }
       if (isUserVisibleClaudeEvent(event)) {
         lastVisibleOutput = Date.now();
@@ -2488,7 +3072,15 @@ class ClaudeBridge {
         });
       }
       eventChain = eventChain
-        .then(() => this._handleEvent(event, replyTo, msgID, streamBuffer, sessionID, onClaudeSessionId, onSessionTitle, cwd, workspaceRestricted, permissions, sendStreamEnd, requestId))
+        .then(async () => {
+          const current = this._activeProcesses.get(msgID);
+          if (!current || !this._canEmitTurn(msgID, current)) return;
+          await this._handleEvent(event, replyTo, msgID, streamBuffer, sessionID, onClaudeSessionId, onSessionTitle, cwd, workspaceRestricted, permissions, sendStreamEnd, requestId);
+          if ((event.type === 'result' || event.type === 'error')
+            && this._activeProcesses.get(msgID) === current) {
+            current.acceptRuntimeEvents = false;
+          }
+        })
         .catch((e) => {
           console.error('[Bridge] Failed to handle Claude event:', e.message, e.stack);
           logUploader.collect('ERROR', '[ChatTrace] claude_event_handle_failed', {
@@ -2504,34 +3096,106 @@ class ClaudeBridge {
         });
     });
 
-    // Track whether the Promise has already been settled (close fires after error)
+    // The task Promise is settled only after ChildProcess `close`.
     let settled = false;
     let timeoutCheck = null;
 
-    proc.on('error', async (err) => {
-      console.error('[Bridge] Claude spawn error:', err.message, err.stack);
-      logUploader.collect('ERROR', '[ChatTrace] claude_spawn_error', {
+    const triggerTransportFailure = (channel, event, error = null) => {
+      recordStreamLifecycle('WARN', channel, event, error);
+      if (
+        activeEntry.processCloseSeen
+        || activeEntry.processExitSeen
+        || activeEntry.protocolTerminalSeen
+        || activeEntry.terminalSettlement
+        || activeEntry.cancelled
+      ) return;
+      if (transportGraceTimer) return;
+      const graceMs = envMs('CHATCC_CLAUDE_TRANSPORT_EXIT_GRACE_MS', 150);
+      transportGraceTimer = setTimeout(() => {
+        transportGraceTimer = null;
+        if (
+          activeEntry.processCloseSeen
+          || activeEntry.processExitSeen
+          || activeEntry.protocolTerminalSeen
+          || activeEntry.terminalSettlement
+          || activeEntry.cancelled
+        ) return;
+        const detail = error?.message ? `: ${error.message}` : '';
+        const failure = {
+          exit_code: 1,
+          code: 'CLAUDE_RUNTIME_TRANSPORT_CLOSED',
+          error: `Claude ${channel} ${event} before protocol terminal${detail}`,
+          ...diagnosticFields(activeEntry),
+        };
+        activeEntry.acceptRuntimeEvents = false;
+        activeEntry.stdinCloseReason = activeEntry.stdinCloseReason || 'failure_cleanup';
+        void sendStreamEnd(failure);
+        requestTermination(`transport_${channel}_${event}`, 'SIGTERM');
+      }, graceMs);
+      transportGraceTimer.unref?.();
+    };
+
+    proc.on('exit', (code, signal) => {
+      activeEntry.processExitSeen = true;
+      activeEntry.processExitCode = code;
+      activeEntry.processExitSignal = signal || '';
+      clearLifecycleTimers();
+      recordStreamLifecycle('INFO', 'process', 'exit');
+    });
+    proc.stdout?.on?.('end', () => triggerTransportFailure('stdout', 'end'));
+    proc.stdout?.on?.('close', () => triggerTransportFailure('stdout', 'close'));
+    proc.stdout?.on?.('error', error => triggerTransportFailure('stdout', 'error', error));
+    proc.stdin?.on?.('close', () => {
+      if (usePermissionControl && !activeEntry.stdinCloseReason) {
+        triggerTransportFailure('stdin', 'close');
+      } else {
+        recordStreamLifecycle('INFO', 'stdin', 'close');
+      }
+    });
+    proc.stdin?.on?.('error', error => {
+      if (usePermissionControl && !activeEntry.stdinCloseReason) {
+        triggerTransportFailure('stdin', 'error', error);
+      } else {
+        recordStreamLifecycle('WARN', 'stdin', 'error', error);
+      }
+    });
+    proc.stderr?.on?.('end', () => recordStreamLifecycle('INFO', 'stderr', 'end'));
+    proc.stderr?.on?.('close', () => recordStreamLifecycle('INFO', 'stderr', 'close'));
+    proc.stderr?.on?.('error', error => recordStreamLifecycle('WARN', 'stderr', 'error', error));
+    rl.on('error', error => triggerTransportFailure('stdout', 'readline_error', error));
+
+    proc.on('error', (err) => {
+      activeEntry.processError = err;
+      const asynchronousSpawnFailure = !proc.pid;
+      console.error(`[Bridge] Claude ${asynchronousSpawnFailure ? 'spawn' : 'process'} error:`, err.message, err.stack);
+      logUploader.collect('ERROR', asynchronousSpawnFailure
+        ? '[ChatTrace] claude_async_spawn_error'
+        : '[ChatTrace] claude_process_error', {
         tag: 'ChatTrace',
         request_id: requestId,
         trace_id: traceId,
         session_id: sessionID,
         msg_id: msgID,
+        pid: proc.pid || '',
         error: err.message,
         critical: true,
         flushSoon: true,
       });
       clearInterval(timeoutCheck);
-      this._settlePendingControlsForMessage(msgID, {
-        reason: 'Claude process failed',
-      });
-      this._activeProcesses.delete(msgID);
-      this._toolUseBlockQueue.delete(msgID);
-      await sendStreamEnd({
-        exit_code: 1,
-        code: 'CLAUDE_SPAWN_FAILED',
-        error: `Failed to spawn claude: ${err.message}`,
-      });
-      if (!settled) { settled = true; reject(err); }
+      if (!activeEntry.protocolTerminalSeen && !activeEntry.terminalSettlement) {
+        activeEntry.acceptRuntimeEvents = false;
+        void sendStreamEnd({
+          exit_code: 1,
+          code: asynchronousSpawnFailure ? 'CLAUDE_SPAWN_FAILED' : 'CLAUDE_PROCESS_ERROR',
+          error: asynchronousSpawnFailure
+            ? `Failed to spawn Claude: ${err.message}`
+            : `Claude process failed: ${err.message}`,
+          ...diagnosticFields(activeEntry),
+        });
+        requestTermination(asynchronousSpawnFailure ? 'async_spawn_error' : 'process_error', 'SIGTERM');
+      } else {
+        scheduleProcessExitCleanup('process_error_after_protocol_terminal');
+      }
     });
 
     proc.stderr.on('data', (data) => {
@@ -2558,6 +3222,7 @@ class ClaudeBridge {
     let apiRetryDuringStartup = false;
     const timeoutWarningsSent = new Set();
     const sendLongRunningWarning = async (code, timeoutMs, message, diagnostics) => {
+      if (!activeEntry.acceptRuntimeEvents || activeEntry.protocolTerminalSeen) return;
       if (timeoutWarningsSent.has(code)) return;
       timeoutWarningsSent.add(code);
       logUploader.collect('WARN', `[ChatTrace] cli_${code.toLowerCase()}_warning`, {
@@ -2587,6 +3252,10 @@ class ClaudeBridge {
       Math.max(10, Math.floor(Math.min(CLAUDE_FIRST_OUTPUT_TIMEOUT_MS, CLAUDE_IDLE_TIMEOUT_MS, CLAUDE_TOOL_IDLE_TIMEOUT_MS) / 2))
     );
     timeoutCheck = setInterval(async () => {
+      if (activeEntry.protocolTerminalSeen || activeEntry.terminalSettlement) {
+        clearInterval(timeoutCheck);
+        return;
+      }
       const now = Date.now();
       const totalMs = now - startedAt;
       const idleMs = now - lastVisibleOutput;
@@ -2650,77 +3319,171 @@ class ClaudeBridge {
     }, timeoutInterval);
     timeoutCheck.unref?.();
 
-    proc.on('close', async (code) => {
+    proc.on('close', (code, signal) => {
+      if (activeEntry.finalizationStarted) return;
+      activeEntry.finalizationStarted = true;
+      activeEntry.processCloseSeen = true;
+      activeEntry.processCloseCode = code;
+      activeEntry.processCloseSignal = signal || '';
       clearInterval(timeoutCheck);
-      await eventChain;
-      const activeEntry = this._activeProcesses.get(msgID);
-      this._settlePendingControlsForMessage(msgID, {
-        reason: 'Claude process closed',
-      });
-      this._activeProcesses.delete(msgID);
-      this._toolUseBlockQueue.delete(msgID);
-      this._askedQuestionIds.delete(msgID);
-      await streamBuffer.end();
-      if (code !== 0 && claudeSessionId && onResumeFailed) {
-        onResumeFailed();
-      }
-      try {
-        const missingFinal = code === 0 && missingPostToolFinal(activeEntry?.replyState);
-        let finalSourceText = finalTextForClose(code, activeEntry);
-        if (missingFinal) {
-          console.error('[Bridge] Missing final assistant text after tool use; emitting diagnostic final_text', `request=${requestId}`, `msg=${msgID}`);
-          logUploader.collect('ERROR', '[ChatTrace] missing_final_after_tool', {
+      clearLifecycleTimers();
+      recordStreamLifecycle('INFO', 'process', 'close');
+
+      void (async () => {
+        const logicalSuccess = activeEntry.protocolTerminalSeen
+          && activeEntry.protocolTerminalKind === 'result';
+        if (!activeEntry.terminalSettlement) {
+          if (activeEntry.cancelled) {
+            claimTerminal({
+              exit_code: 1,
+              final_state: 'cancelled',
+              code: 'CLAUDE_CANCELLED',
+              error: 'Claude 本次回复已取消。',
+            }, 'process_close_cancelled');
+          } else if (!activeEntry.protocolTerminalSeen) {
+            const processError = activeEntry.processError;
+            claimTerminal({
+              exit_code: 1,
+              code: processError
+                ? (proc.pid ? 'CLAUDE_PROCESS_ERROR' : 'CLAUDE_SPAWN_FAILED')
+                : 'CLAUDE_RUNTIME_TRANSPORT_CLOSED',
+              error: processError
+                ? `Claude process failed: ${processError.message}`
+                : `Claude process closed before protocol terminal (code=${String(code)} signal=${signal || ''})`,
+              ...diagnosticFields(activeEntry),
+            }, processError ? 'process_error_close' : 'process_close_without_terminal');
+          }
+        }
+
+        const eventDrainMs = envMs('CHATCC_CLAUDE_EVENT_DRAIN_GRACE_MS', 2000);
+        const eventDrain = await settleWithin(eventChain, eventDrainMs);
+        if (eventDrain.status === 'timeout') {
+          logUploader.collect('WARN', '[ChatTrace] claude_event_drain_timeout', {
             tag: 'ChatTrace',
             request_id: requestId,
             trace_id: traceId,
             session_id: sessionID,
             msg_id: msgID,
-            tool_count: activeEntry?.replyState?.tools?.size || 0,
+            deadline_ms: eventDrainMs,
             critical: true,
             flushSoon: true,
           });
         }
-        const finalText = code === 0 && finalSourceText
-          ? splitByUTF8Bytes(finalSourceText)[0]
-          : '';
-        const finalSegmentID = activeEntry?.currentTextSegmentID || msgID;
-        if (missingFinal && finalText) {
-          await this._sendMissingFinalAgentText(replyTo, msgID, sessionID, requestId, finalSegmentID, finalText);
-        }
-        await sendStreamEnd(activeEntry?.cancelled ? {
-          exit_code: 1,
-          final_state: 'cancelled',
-          code: 'CLAUDE_CANCELLED',
-          error: 'Claude 本次回复已取消。',
-        } : {
-          exit_code: code,
-          ...(finalText ? {
-            final_text: finalText,
-            segment_id: finalSegmentID,
-            phase: (activeEntry?.textSegmentIndex || 1) > 1 ? 'post_tool' : 'initial',
-            final_text_truncated: Buffer.byteLength(finalSourceText, 'utf8') > Buffer.byteLength(finalText, 'utf8'),
-          } : {}),
-        });
-      } catch (e) {
-        console.error('[Bridge] Failed to send stream_end:', e.message, e.stack);
-      }
-      logUploader.collect(code === 0 ? 'INFO' : 'WARN', '[ChatTrace] ended claude', {
-        tag: 'ChatTrace',
-        request_id: requestId,
-        trace_id: traceId,
-        session_id: sessionID,
-        msg_id: msgID,
-        exit_code: code,
-        duration_ms: Date.now() - spawnStartedAt,
-        critical: true,
-        flushSoon: true,
-      });
-      console.log('[Bridge] Claude Code exited:', code, 'request=', requestId);
+        activeEntry.acceptRuntimeEvents = false;
 
-      for (const imgPath of images) {
-        try { fs.unlinkSync(imgPath); } catch (e) {}
-      }
-      if (!settled) { settled = true; resolve(code); }
+        const bufferDrain = await settleWithin(streamBuffer.end(), eventDrainMs);
+        if (bufferDrain.status === 'timeout') {
+          logUploader.collect('WARN', '[ChatTrace] claude_stream_buffer_drain_timeout', {
+            tag: 'ChatTrace',
+            request_id: requestId,
+            trace_id: traceId,
+            session_id: sessionID,
+            msg_id: msgID,
+            deadline_ms: eventDrainMs,
+            critical: true,
+            flushSoon: true,
+          });
+        }
+
+        if (!activeEntry.terminalSettlement && activeEntry.protocolTerminalKind === 'error') {
+          claimTerminal({
+            exit_code: 1,
+            code: 'CLAUDE_RUNTIME_ERROR',
+            error: activeEntry.protocolTerminalError || 'Claude runtime error',
+            ...diagnosticFields(activeEntry),
+          }, 'protocol_terminal_error');
+        } else if (!activeEntry.terminalSettlement && logicalSuccess) {
+          const missingFinal = missingPostToolFinal(activeEntry.replyState);
+          const finalSourceText = finalTextForClose(0, activeEntry)
+            || activeEntry.protocolTerminalText
+            || '';
+          const finalText = finalSourceText ? splitByUTF8Bytes(finalSourceText)[0] : '';
+          const finalSegmentID = activeEntry.currentTextSegmentID || msgID;
+          if (missingFinal) {
+            console.error('[Bridge] Missing final assistant text after tool use; emitting diagnostic final_text', `request=${requestId}`, `msg=${msgID}`);
+            logUploader.collect('ERROR', '[ChatTrace] missing_final_after_tool', {
+              tag: 'ChatTrace',
+              request_id: requestId,
+              trace_id: traceId,
+              session_id: sessionID,
+              msg_id: msgID,
+              tool_count: activeEntry.replyState?.tools?.size || 0,
+              critical: true,
+              flushSoon: true,
+            });
+            if (finalText) {
+              await settleWithin(
+                this._sendMissingFinalAgentText(replyTo, msgID, sessionID, requestId, finalSegmentID, finalText),
+                eventDrainMs
+              );
+            }
+          }
+          claimTerminal({
+            exit_code: 0,
+            ...(finalText ? {
+              final_text: finalText,
+              segment_id: finalSegmentID,
+              phase: (activeEntry.textSegmentIndex || 1) > 1 ? 'post_tool' : 'initial',
+              final_text_truncated: Buffer.byteLength(finalSourceText, 'utf8') > Buffer.byteLength(finalText, 'utf8'),
+            } : {}),
+          }, 'protocol_terminal_success');
+        }
+
+        this._settlePendingControlsForMessage(msgID, {
+          reason: activeEntry.terminalSettlement?.payload?.error || 'Claude process closed',
+        });
+        if (code !== 0 && !logicalSuccess && claudeSessionId && onResumeFailed) {
+          onResumeFailed();
+        }
+        await sendStreamEnd(activeEntry.terminalSettlement?.payload || {
+          exit_code: 1,
+          code: 'CLAUDE_RUNTIME_TRANSPORT_CLOSED',
+          error: 'Claude process closed without a terminal outcome',
+        });
+
+        this._releaseToolIDs(activeEntry);
+        this._toolUseBlockQueue.delete(msgID);
+        this._askedQuestionIds.delete(msgID);
+        if (options.usageRun && activeEntry.cancelled) options.usageRun.outcome = 'interrupted';
+        const receipt = this._cacheTerminalReceipt(activeEntry);
+        if (receipt && typeof onTerminalReceipt === 'function') onTerminalReceipt(receipt);
+        if (this._activeProcesses.get(msgID) === activeEntry) {
+          this._activeProcesses.delete(msgID);
+        }
+
+        logUploader.collect(activeEntry.terminalSettlement?.outcome === 'success' ? 'INFO' : 'WARN', '[ChatTrace] ended claude', {
+          tag: 'ChatTrace',
+          request_id: requestId,
+          trace_id: traceId,
+          session_id: sessionID,
+          msg_id: msgID,
+          exit_code: activeEntry.terminalSettlement?.payload?.exit_code,
+          process_exit_code: code,
+          process_signal: signal || '',
+          duration_ms: Date.now() - spawnStartedAt,
+          critical: true,
+          flushSoon: true,
+        });
+        console.log('[Bridge] Claude Code exited:', code, 'request=', requestId);
+
+        for (const imgPath of images) {
+          try { fs.unlinkSync(imgPath); } catch (e) {}
+        }
+        if (!settled) {
+          settled = true;
+          if (activeEntry.processError && !activeEntry.protocolTerminalSeen) {
+            reject(activeEntry.processError);
+          } else {
+            resolve(activeEntry.terminalSettlement?.payload?.exit_code ?? code);
+          }
+        }
+      })().catch((error) => {
+        console.error('[Bridge] Claude close finalization failed:', error.message, error.stack);
+        if (!settled) {
+          settled = true;
+          reject(error);
+        }
+      });
     });
     }); // end Promise wrapper
   }
@@ -2751,7 +3514,9 @@ class ClaudeBridge {
   }
 
   async _handleEvent(event, replyTo, msgID, streamBuffer, sessionID, onClaudeSessionId, onSessionTitle, cwd, workspaceRestricted = false, permissions = null, sendStreamEnd = null, requestId = msgID) {
+    if (event?.type === 'stream_event') return;
     const entry = this._activeProcesses.get(msgID);
+    if (!this._canEmitTurn(msgID, entry)) return;
     const normalizedEvents = normalizeClaudeEvent(event, {
       replyState: entry?.replyState,
       msgID,
@@ -2759,6 +3524,7 @@ class ClaudeBridge {
       requestID: requestId,
     });
     for (const normalized of normalizedEvents) {
+      if (!this._canEmitTurn(msgID, entry)) return;
       await this._handleNormalizedEvent(
         normalized,
         event,
@@ -2779,6 +3545,7 @@ class ClaudeBridge {
 
   async _handleNormalizedEvent(normalized, originalEvent, replyTo, msgID, streamBuffer, sessionID, onClaudeSessionId, onSessionTitle, cwd, workspaceRestricted = false, permissions = null, sendStreamEnd = null, requestId = msgID) {
     const entry = this._activeProcesses.get(msgID);
+    if (!this._canEmitTurn(msgID, entry)) return;
     switch (normalized.type) {
       case CHATCC_EVENT_TYPES.CLAUDE_SESSION:
         this._handleSystemEvent({
@@ -2795,6 +3562,7 @@ class ClaudeBridge {
       case CHATCC_EVENT_TYPES.USER_QUESTION:
         if (entry) entry.textSinceLastTool = false;
         await streamBuffer.flush();
+        if (!this._canEmitTurn(msgID, entry)) return;
         this._advanceTextSegmentAfterTool(msgID, 'user_question');
         await this._sendUserQuestion(replyTo, msgID, sessionID, requestId, normalized.toolUseID, normalized.questions);
         break;
@@ -2843,7 +3611,7 @@ class ClaudeBridge {
         break;
 
       case CHATCC_EVENT_TYPES.QUESTION_PERMISSION_REQUEST:
-        await this._handleQuestionPermissionRequest(normalized, replyTo, msgID, sessionID, sendStreamEnd, requestId);
+        await this._handleQuestionPermissionRequest(normalized, replyTo, msgID, sessionID, sendStreamEnd, requestId, permissions);
         break;
 
       case CHATCC_EVENT_TYPES.UNSUPPORTED_CONTROL_REQUEST:
@@ -2903,11 +3671,17 @@ class ClaudeBridge {
   }
 
   async _sendUserQuestion(replyTo, msgID, sessionID, requestId, toolUseID, questions) {
+    const entry = this._activeProcesses.get(msgID);
+    if (!this._canEmitTurn(msgID, entry)) return false;
     let ids = this._askedQuestionIds.get(msgID);
     if (!ids) { ids = new Set(); this._askedQuestionIds.set(msgID, ids); }
     if (ids.has(toolUseID)) return false;
     ids.add(toolUseID);
     try {
+      if (!this._canEmitTurn(msgID, entry)) {
+        ids.delete(toolUseID);
+        return false;
+      }
       await this.imClient.sendCustomMessage(replyTo, 'user_question', {
         msg_id: msgID,
         session_id: sessionID,
@@ -2932,8 +3706,9 @@ class ClaudeBridge {
     }
   }
 
-  _registerQuestionPermissionRequest({ toolUseID, controlRequestID, msgID, replyTo, sessionID, questions, sendStreamEnd = null }) {
-    if (!toolUseID) return;
+  _registerQuestionPermissionRequest({ toolUseID, controlRequestID, msgID, replyTo, sessionID, questions, permissions = null, turnRequestID = '', sendStreamEnd = null }) {
+    const entry = this._activeProcesses.get(msgID);
+    if (!toolUseID || !this._canEmitTurn(msgID, entry)) return false;
     const questionKey = this._controlKey(sessionID, toolUseID);
     const old = this._pendingQuestionRequests.get(questionKey);
     if (old?.timer) clearTimeout(old.timer);
@@ -2942,6 +3717,12 @@ class ClaudeBridge {
       const pending = this._pendingQuestionRequests.get(questionKey);
       if (!pending) return;
       this._pendingQuestionRequests.delete(questionKey);
+      this._rememberTerminalQuestion(pending, 'expired', 'QUESTION_ANSWER_TIMEOUT');
+      this._sendQuestionStatus(pending, 'expired', {
+        reason_code: 'QUESTION_ANSWER_TIMEOUT',
+        resolution: 'none',
+        expired_at: new Date().toISOString(),
+      });
       const active = this._activeProcesses.get(msgID);
       if (active) {
         active.lastControlRequest = {
@@ -2992,20 +3773,28 @@ class ClaudeBridge {
       replyTo,
       sessionID,
       questions: questions || [],
+      permissions,
+      turnRequestID: turnRequestID || msgID,
       timer,
     });
+    return true;
   }
 
-  async _handleQuestionPermissionRequest(normalized, replyTo, msgID, sessionID, sendStreamEnd = null, requestId = msgID) {
+  async _handleQuestionPermissionRequest(normalized, replyTo, msgID, sessionID, sendStreamEnd = null, requestId = msgID, permissions = null) {
+    const entry = this._activeProcesses.get(msgID);
+    if (!this._canEmitTurn(msgID, entry)) return;
     const toolUseID = normalized.toolUseID;
     if (!toolUseID) return;
-    this._registerQuestionPermissionRequest({
+    const registered = this._registerQuestionPermissionRequest({
       toolUseID,
       controlRequestID: normalized.controlRequestID,
       msgID, replyTo, sessionID,
       questions: normalized.questions || [],
+      permissions,
+      turnRequestID: requestId,
       sendStreamEnd,
     });
+    if (!registered || !this._canEmitTurn(msgID, entry)) return;
     const alreadyDisplayed = this._askedQuestionIds.get(msgID)?.has(toolUseID) === true;
     const displayed = await this._sendUserQuestion(
       replyTo,
@@ -3015,6 +3804,7 @@ class ClaudeBridge {
       toolUseID,
       normalized.questions || []
     );
+    if (!this._canEmitTurn(msgID, entry)) return;
     if (displayed || alreadyDisplayed) return;
 
     const questionKey = this._controlKey(sessionID, toolUseID);
@@ -3054,34 +3844,33 @@ class ClaudeBridge {
   }
 
   async _handleNormalizedToolResult(normalized, replyTo, msgID, streamBuffer, sessionID, requestId = msgID) {
+    const entry = this._activeProcesses.get(msgID);
+    if (!this._canEmitTurn(msgID, entry)) return;
     const questionIds = this._askedQuestionIds.get(msgID);
     if (questionIds && questionIds.has(normalized.toolUseID)) {
       questionIds.delete(normalized.toolUseID);
       return;
     }
     await streamBuffer.flush();
+    if (!this._canEmitTurn(msgID, entry)) return;
 
     const output = normalized.output || '';
-    const pendingApprovalKey = this._findPendingApprovalKey(
-      this._pendingToolApprovals,
-      normalized.toolUseID,
-      sessionID
-    );
-    if (pendingApprovalKey) this._pendingToolApprovals.delete(pendingApprovalKey);
-    const meta = this._toolMeta.get(normalized.toolUseID);
+    const active = entry;
+    this._removeUnmatchedToolUse(active, normalized.toolUseID);
+    const appToolUseID = this._appToolUseID(msgID, normalized.toolUseID);
+    const meta = active?.toolMeta?.get(normalized.toolUseID);
     if (!meta) {
       this._advanceTextSegmentAfterTool(msgID, 'tool_result_without_start');
     }
-    this._toolMeta.delete(normalized.toolUseID);
-    const active = this._activeProcesses.get(msgID);
+    active?.toolMeta?.delete(normalized.toolUseID);
     if (active) {
       active.lastToolResult = {
-        id: normalized.toolUseID || '',
+        id: appToolUseID,
         isError: normalized.type === CHATCC_EVENT_TYPES.TOOL_FAILED,
         at: Date.now(),
       };
       active.lastTool = {
-        id: normalized.toolUseID || '',
+        id: appToolUseID,
         name: meta?.toolName || active.lastTool?.name || '',
         state: normalized.type === CHATCC_EVENT_TYPES.TOOL_FAILED ? 'failed' : 'completed',
         inputSummary: meta?.inputSummary || active.lastTool?.inputSummary || '',
@@ -3093,7 +3882,7 @@ class ClaudeBridge {
       msg_id: msgID,
       session_id: sessionID,
       request_id: requestId,
-      tool_use_id: normalized.toolUseID,
+      tool_use_id: appToolUseID,
       state: normalized.type === CHATCC_EVENT_TYPES.TOOL_FAILED ? 'failed' : 'completed',
       output: output.slice(0, 4000),
     };
@@ -3111,6 +3900,7 @@ class ClaudeBridge {
     }
 
     try {
+      if (!this._canEmitTurn(msgID, entry)) return;
       await this.imClient.sendCustomMessage(replyTo, 'agent_tool', payload);
     } catch (e) {
       console.error('[Bridge] Failed to send tool_result:', e.message, e.stack);
@@ -3121,6 +3911,7 @@ class ClaudeBridge {
   async _handleNormalizedFinalAnswer(normalized, replyTo, streamBuffer, onSessionTitle, msgID, sendStreamEnd = null, requestId = msgID, sessionID = '') {
     const resultText = normalized.text || '';
     const entry = msgID ? this._activeProcesses.get(msgID) : null;
+    if (!this._canEmitTurn(msgID, entry)) return;
     const hasStreamedText = typeof streamBuffer.hasReceivedContent === 'function'
       ? streamBuffer.hasReceivedContent()
       : false;
@@ -3151,15 +3942,21 @@ class ClaudeBridge {
         resultText,
         shouldMaterializeResultText ? 'result_final_answer' : 'final_result_sync'
       );
+      if (!this._canEmitTurn(msgID, entry)) return;
     }
 
     await streamBuffer.flush();
+    if (!this._canEmitTurn(msgID, entry)) return;
     await streamBuffer.end();
+    if (!this._canEmitTurn(msgID, entry)) return;
     if (entry && resultText) {
       entry.finalResultText = resultText;
       noteFinalResult(entry.replyState, resultText);
     }
-    if (entry?.proc?.stdin?.writable) {
+    if (typeof entry?.endStdin === 'function') {
+      entry.endStdin('protocol_terminal');
+    } else if (entry?.proc?.stdin?.writable) {
+      entry.stdinCloseReason = entry.stdinCloseReason || 'protocol_terminal';
       try { entry.proc.stdin.end(); } catch {}
     }
 
@@ -3215,6 +4012,8 @@ class ClaudeBridge {
   async _sendSyntheticAgentText(replyTo, msgID, sessionID, requestId, finalSegmentID, finalText, reason) {
     const content = String(finalText || '');
     if (!content.trim()) return;
+    const entry = this._activeProcesses.get(msgID);
+    if (!this._canEmitTurn(msgID, entry)) return;
     try {
       await this.imClient.sendCustomMessage(replyTo, 'agent_text', {
         msg_id: finalSegmentID || `${msgID}-final`,
@@ -3301,25 +4100,51 @@ class ClaudeBridge {
   }
 
   async _handleToolUseBlock(block, replyTo, msgID, streamBuffer, sessionID, cwd, workspaceRestricted, permissions, useControl, sendStreamEnd = null, requestId = msgID) {
+    const entry = this._activeProcesses.get(msgID);
+    if (!this._canEmitTurn(msgID, entry)) return;
     await streamBuffer.flush();
+    if (!this._canEmitTurn(msgID, entry)) return;
     this._advanceTextSegmentAfterTool(msgID, `tool_${block.name || 'unknown'}`);
-
-    if (useControl) {
-      const queue = this._toolUseBlockQueue.get(msgID) || [];
-      queue.push(block.id);
-      this._toolUseBlockQueue.set(msgID, queue);
-    }
 
     const inputSummary = summarizeToolInput(block.name, block.input || {});
     const resolvedPaths = this._resolvedToolPaths(block.name, block.input || {}, cwd);
     const policy = classifyToolPolicy(block.name, block.input || {}, cwd);
+    const unmatchedPermission = this._takeUnmatchedPermissionRequest(entry, block.name, block.input || {});
+    if (unmatchedPermission?.ambiguous) {
+      await this._failPermissionCorrelation({
+        entry,
+        replyTo,
+        msgID,
+        sessionID,
+        toolName: block.name,
+        candidateCount: unmatchedPermission.candidateCount,
+        exactCount: unmatchedPermission.exactCount,
+        sendStreamEnd,
+      });
+      return;
+    }
+    if (!this._canEmitTurn(msgID, entry)) return;
+    const appToolUseID = this._appToolUseID(
+      msgID,
+      block.id,
+      unmatchedPermission?.requestId || ''
+    );
+    if (unmatchedPermission?.pending) {
+      unmatchedPermission.pending.runtimeToolID = block.id;
+    } else if (entry) {
+      if (!Array.isArray(entry.unmatchedToolUses)) entry.unmatchedToolUses = [];
+      entry.unmatchedToolUses.push({
+        runtimeToolID: block.id,
+        toolName: block.name,
+        inputFingerprint: toolInputCorrelationFingerprint(block.input || {}),
+      });
+    }
 
     // Store tool meta for use in completion message
-    this._toolMeta.set(block.id, { toolName: block.name, input: block.input || {}, inputSummary, policy });
-    const entry = this._activeProcesses.get(msgID);
+    entry?.toolMeta?.set(block.id, { toolName: block.name, input: block.input || {}, inputSummary, policy });
     if (entry) {
       entry.lastTool = {
-        id: block.id || '',
+        id: appToolUseID,
         name: block.name || '',
         state: 'started',
         inputSummary,
@@ -3333,26 +4158,13 @@ class ClaudeBridge {
       session_id: sessionID,
       msg_id: msgID,
       tool_name: block.name || '',
-      tool_use_id: block.id || '',
-      tool_input: inputSummary,
-      tool_paths: resolvedPaths.join('\n'),
+      app_tool_use_id: appToolUseID,
+      runtime_tool_id: block.id || '',
       tool_category: policy.toolCategory,
       risk_level: policy.riskLevel,
       use_control: !!useControl,
       flushSoon: true,
     });
-
-    const sensitive = this._requiresApprovalForTool(block.name, block.input || {}, permissions, cwd);
-
-    let workspaceBlocked = false;
-    let workspaceViolation = false;
-    let workspaceErrorCode = '';
-    if (workspaceRestricted && cwd) {
-      const validation = await this._validateToolWorkspace(block.name, block.input || {}, cwd);
-      workspaceBlocked = !validation.ok;
-      workspaceViolation = validation.workspaceViolation;
-      workspaceErrorCode = validation.code;
-    }
 
     const buildPayload = () => {
       const payload = {
@@ -3361,17 +4173,12 @@ class ClaudeBridge {
         request_id: requestId,
         tool: block.name,
         input: block.input,
-        tool_use_id: block.id,
-        state: (sensitive || workspaceBlocked) ? 'pending' : 'executing',
-        tool_category: workspaceBlocked ? 'high_risk' : policy.toolCategory,
-        risk_level: workspaceBlocked ? 'blocked' : policy.riskLevel,
-        approval_reason: workspaceBlocked
-          ? (workspaceViolation
-            ? '工具路径超出工作区限制，Agent 已直接拒绝'
-            : 'Bash 语法无法可靠证明受工作区约束，Agent 已安全拒绝')
-          : policy.approvalReason,
+        tool_use_id: appToolUseID,
+        state: 'executing',
+        tool_category: policy.toolCategory,
+        risk_level: policy.riskLevel,
+        approval_reason: policy.approvalReason,
       };
-      if (workspaceErrorCode) payload.workspace_error_code = workspaceErrorCode;
       if (resolvedPaths.length > 0) payload.resolved_paths = resolvedPaths;
 
       // Generate diff preview for Edit tool
@@ -3387,45 +4194,14 @@ class ClaudeBridge {
       return payload;
     };
 
-    if (useControl) {
-      if (sensitive || workspaceBlocked) {
-        if (entry) entry.lastTool = { ...(entry.lastTool || {}), inputSummary, state: 'waiting_control_request', at: Date.now() };
-        return;
-      }
-      const payload = buildPayload();
-      payload.state = 'executing';
-      if (entry) entry.lastTool = { ...(entry.lastTool || {}), inputSummary, state: 'executing', at: Date.now() };
-      try {
-        await this.imClient.sendCustomMessage(replyTo, 'agent_tool', payload);
-      } catch (e) {
-        console.error('[Bridge] Failed to send agent_tool:', e.message, e.stack);
-        throw e;
-      }
-    } else {
-      const payload = buildPayload();
-      if (sensitive) {
-        payload.requires_approval = true;
-      }
-      if (workspaceBlocked) {
-        payload.requires_approval = true;
-        payload.workspace_violation = workspaceViolation;
-      }
-      try {
-        await this.imClient.sendCustomMessage(replyTo, 'agent_tool', payload);
-      } catch (e) {
-        console.error('[Bridge] Failed to send agent_tool:', e.message, e.stack);
-        throw e;
-      }
-
-      if (sensitive || workspaceBlocked) {
-        if (entry) entry.lastTool = { ...(entry.lastTool || {}), inputSummary, state: 'waiting_client_approval', at: Date.now() };
-        this._pendingToolApprovals.set(this._controlKey(sessionID, block.id), {
-          msgID,
-          replyTo,
-          sessionID,
-          sendStreamEnd,
-        });
-      }
+    const payload = buildPayload();
+    if (entry) entry.lastTool = { ...(entry.lastTool || {}), inputSummary, state: 'executing', at: Date.now() };
+    try {
+      if (!this._canEmitTurn(msgID, entry)) return;
+      await this.imClient.sendCustomMessage(replyTo, 'agent_tool', payload);
+    } catch (e) {
+      console.error('[Bridge] Failed to send agent_tool:', e.message, e.stack);
+      throw e;
     }
   }
 
@@ -3469,27 +4245,23 @@ class ClaudeBridge {
           output = '';
         }
 
-        const pendingApprovalKey = this._findPendingApprovalKey(
-          this._pendingToolApprovals,
-          block.tool_use_id,
-          sessionID
-        );
-        if (pendingApprovalKey) this._pendingToolApprovals.delete(pendingApprovalKey);
-        const meta = this._toolMeta.get(block.tool_use_id);
+        const active = this._activeProcesses.get(msgID);
+        this._removeUnmatchedToolUse(active, block.tool_use_id);
+        const appToolUseID = this._appToolUseID(msgID, block.tool_use_id);
+        const meta = active?.toolMeta?.get(block.tool_use_id);
         if (!meta) {
           this._advanceTextSegmentAfterTool(msgID, 'tool_result_without_start');
         }
-        this._toolMeta.delete(block.tool_use_id);
-        const active = this._activeProcesses.get(msgID);
+        active?.toolMeta?.delete(block.tool_use_id);
         if (active) {
           noteToolResult(active.replyState, block.tool_use_id, !!block.is_error);
           active.lastToolResult = {
-            id: block.tool_use_id || '',
+            id: appToolUseID,
             isError: !!block.is_error,
             at: Date.now(),
           };
           active.lastTool = {
-            id: block.tool_use_id || '',
+            id: appToolUseID,
             name: meta?.toolName || active.lastTool?.name || '',
             state: block.is_error ? 'failed' : 'completed',
             inputSummary: meta?.inputSummary || active.lastTool?.inputSummary || '',
@@ -3501,7 +4273,7 @@ class ClaudeBridge {
           msg_id: msgID,
           session_id: sessionID,
           request_id: requestId,
-          tool_use_id: block.tool_use_id,
+          tool_use_id: appToolUseID,
           state: block.is_error ? 'failed' : 'completed',
           output: output.slice(0, 4000),
         };
@@ -3568,7 +4340,10 @@ class ClaudeBridge {
         entry.finalResultText = resultText;
         noteFinalResult(entry.replyState, resultText);
       }
-      if (entry?.proc?.stdin?.writable) {
+      if (typeof entry?.endStdin === 'function') {
+        entry.endStdin('protocol_terminal');
+      } else if (entry?.proc?.stdin?.writable) {
+        entry.stdinCloseReason = entry.stdinCloseReason || 'protocol_terminal';
         try { entry.proc.stdin.end(); } catch {}
       }
     }

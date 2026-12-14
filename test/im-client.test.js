@@ -1990,6 +1990,167 @@ describe('IMClient', () => {
     expect(payload.agent_id).toBe('agent-im-id');
   });
 
+  test('capability probe send preserves dynamic capabilities and removes runtime diagnostics', async () => {
+    tim.sendMessage.mockResolvedValue();
+    const client = new IMClient('app', 'agent-im-id', 'sig');
+    const runtimeDiagnostics = Array.from({ length: 24 }, (_, index) => ({
+      id: `runtime-${index}`,
+      command_resolved_path: `/very/long/runtime/path/${index}/binary`,
+      warning: 'diagnostic'.repeat(100),
+      capabilities: Object.fromEntries(
+        Array.from({ length: 50 }, (_, feature) => [`feature_${feature}`, true])
+      ),
+    }));
+
+    await client.sendCustomMessage('recipient', 'capability_probe_response', {
+      request_id: 'probe-send',
+      trace_id: 'probe-send-trace',
+      agentVersion: '0.8.test',
+      protocolVersion: 2,
+      capability_probe_complete: true,
+      runtime: 'claude_code',
+      runtime_probe: {
+        version: 1,
+        refresh_state: 'ready',
+        stale: false,
+        runtimes: runtimeDiagnostics,
+      },
+      capabilities: {
+        file: { create: true, rename: true, markdown_open_v3: true },
+        shell: { terminal_workspace_pty: true },
+      },
+      capability_map: {
+        terminal_workspace_pty: true,
+        file_create: true,
+        file_rename: true,
+        file_markdown_open_v3: true,
+      },
+      capability_list: [
+        'terminal_workspace_pty', 'file_create', 'file_rename', 'file_markdown_open_v3',
+      ],
+      terminal_workspace_pty_status: 'available',
+      terminal_workspace_pty_reason: '',
+      file_create_status: 'available',
+      file_create_reason: '',
+      file_rename_status: 'available',
+      file_rename_reason: '',
+      file_markdown_inline_max_bytes: 1048576,
+    });
+
+    const data = tim.createCustomMessage.mock.calls[0][0].payload.data;
+    const parsed = JSON.parse(data);
+    expect(Buffer.byteLength(data, 'utf8')).toBeLessThanOrEqual(11 * 1024);
+    expect(parsed).toMatchObject({
+      cc_type: 'capability_probe_response',
+      request_id: 'probe-send',
+      trace_id: 'probe-send-trace',
+      capability_probe_complete: true,
+      capability_map: {
+        terminal_workspace_pty: true,
+        file_create: true,
+        file_rename: true,
+        file_markdown_open_v3: true,
+      },
+      terminal_workspace_pty_status: 'available',
+      file_create_status: 'available',
+      file_rename_status: 'available',
+      file_markdown_inline_max_bytes: 1048576,
+      payload_truncated: true,
+      payload_truncation_reason: 'capability_probe_runtime_details_removed',
+    });
+    expect(parsed.runtime_probe).not.toHaveProperty('runtimes');
+  });
+
+  test('routes a capability probe through the real IM client budget sanitizer to the wire', async () => {
+    tim.sendMessage.mockResolvedValue();
+    const client = new IMClient('app', 'agent-im-id', 'sig');
+    const { createAgentMessageRouter } = require('../src/agent-message-router');
+    const runtimeDiagnostics = Array.from({ length: 24 }, (_, index) => ({
+      id: `runtime-${index}`,
+      label: `Runtime ${index}`,
+      command_resolved_path: `/private/runtime/${index}`,
+      warning: 'diagnostic'.repeat(100),
+    }));
+    const runtimeSnapshot = {
+      defaultRuntime: {
+        id: 'claude_code',
+        label: 'Claude Code',
+        capabilities: { terminal_basic: true, file_read: true },
+      },
+      availableRuntimes: runtimeDiagnostics,
+      diagnostics: runtimeDiagnostics,
+      refresh_state: 'ready',
+      checked_at: '2026-08-16T00:00:00.000Z',
+      stale: false,
+    };
+    let oversizedReason = false;
+    const router = createAgentMessageRouter({
+      imClient: client,
+      bridge: {},
+      sessions: {},
+      runtime: { id: 'claude_code' },
+      fileService: {},
+      termBridge: {},
+      config: { agentUserID: 'agent-im-id' },
+      maintenanceService: { handle: jest.fn(async () => true) },
+      runtimeRegistry: { refreshIfStale: jest.fn(() => runtimeSnapshot) },
+      workspacePtyManager: {
+        ready: jest.fn(async () => {}),
+        capability: jest.fn(() => ({
+          terminal_workspace_pty: true,
+          terminal_workspace_pty_status: 'available',
+          terminal_workspace_pty_reason: oversizedReason
+            ? 'oversized-diagnostic-'.repeat(1000)
+            : '',
+        })),
+      },
+    });
+
+    await expect(router.handle('studio-client', {
+      cc_type: 'capability_probe_request',
+      request_id: 'probe-wire-success',
+      trace_id: 'trace-wire-success',
+    })).resolves.toBe(true);
+
+    const successData = tim.createCustomMessage.mock.calls[0][0].payload.data;
+    const successWire = JSON.parse(successData);
+    expect(successWire).toMatchObject({
+      cc_type: 'capability_probe_response',
+      request_id: 'probe-wire-success',
+      trace_id: 'trace-wire-success',
+      capability_probe_complete: true,
+      runtime_probe: { count: 24 },
+      capability_map: { terminal_workspace_pty: true },
+      terminal_workspace_pty_status: 'available',
+    });
+    expect(successWire.runtime_probe).not.toHaveProperty('runtimes');
+
+    oversizedReason = true;
+    await expect(router.handle('studio-client', {
+      cc_type: 'capability_probe_request',
+      request_id: '00000000-0000-4000-8000-000000000101',
+      trace_id: '00000000-0000-4000-8000-000000000101',
+    })).resolves.toBe(true);
+
+    expect(tim.sendMessage).toHaveBeenCalledTimes(2);
+    const data = tim.createCustomMessage.mock.calls[1][0].payload.data;
+    const wire = JSON.parse(data);
+    expect(Buffer.byteLength(data, 'utf8')).toBeLessThanOrEqual(11 * 1024);
+    expect(wire).toMatchObject({
+      cc_type: 'capability_probe_response',
+      v: 2,
+      min_v: 2,
+      request_id: '00000000-0000-4000-8000-000000000101',
+      trace_id: '00000000-0000-4000-8000-000000000101',
+      agentVersion: expect.any(String),
+      protocolVersion: 2,
+      capability_probe_complete: false,
+      status: 'error',
+      code: 'CAPABILITY_PROBE_INCOMPLETE',
+    });
+    expect(wire).not.toHaveProperty('capability_map');
+  });
+
   test('sendCustomMessage shrinks oversized agent_tool payloads before Tencent IM send', async () => {
     tim.sendMessage.mockResolvedValue();
 

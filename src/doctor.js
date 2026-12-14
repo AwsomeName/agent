@@ -809,7 +809,10 @@ async function runDoctorAll(args = process.argv.slice(3), deps = {}) {
   stdout.write(`  traceId: ${capabilityProbe.traceId || '(none)'}\n`);
   stdout.write(`  runtime: ${capabilityProbe.runtime || '(unknown)'}\n`);
   stdout.write(`  capabilities: file=${Object.values(capabilityProbe.capabilities.file).some(Boolean) ? 'yes' : 'no'} shell=${Object.values(capabilityProbe.capabilities.shell).some(Boolean) ? 'yes' : 'no'} agent=${Object.values(capabilityProbe.capabilities.agent).some(Boolean) ? 'yes' : 'no'} session=${Object.values(capabilityProbe.capabilities.session).some(Boolean) ? 'yes' : 'no'}\n`);
-  stdout.write(`  runtime probe runtimes: ${capabilityProbe.runtime_probe.runtimes.length}\n`);
+  stdout.write(
+    `  runtime probe: refresh_state=${capabilityProbe.runtime_probe.refresh_state || 'direct'} `
+    + `stale=${capabilityProbe.runtime_probe.stale ? 'yes' : 'no'} details=separate_query\n`
+  );
 
   const statusReport = (deps.inspectStatus || inspectStatus)();
   stdout.write('\n--- Lightweight status ---\n');

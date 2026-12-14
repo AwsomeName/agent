@@ -117,8 +117,8 @@ describe('ClaudeBridge timeout handling', () => {
       expect.arrayContaining(['--output-format', 'stream-json', '--input-format', 'stream-json']),
       expect.objectContaining({ cwd: process.cwd() })
     );
-    expect(mockSpawn.mock.calls[0][1]).toContain('--dangerously-skip-permissions');
-    expect(mockSpawn.mock.calls[0][1]).not.toContain('--permission-prompt-tool');
+    expect(mockSpawn.mock.calls[0][1]).toContain('--permission-prompt-tool');
+    expect(mockSpawn.mock.calls[0][1]).not.toContain('--dangerously-skip-permissions');
     expect(mockExecFile).toHaveBeenCalledTimes(1);
   });
 
@@ -577,11 +577,11 @@ describe('ClaudeBridge timeout handling', () => {
       request_id: 'req-tool-timeout',
       code: 'CLAUDE_TOOL_IDLE_TIMEOUT',
       last_tool_name: 'Bash',
-      last_tool_use_id: 'tool-stuck-1',
+      last_tool_use_id: expect.stringMatching(/^[0-9a-f-]{36}$/i),
     });
     expect(['started', 'executing']).toContain(warning.payload.last_tool_state);
-    expect(warning.payload.last_tool_input).toContain('find /huge/path');
-    expect(warning.payload.message).toContain('find /huge/path');
+    expect(warning.payload).not.toHaveProperty('last_tool_input');
+    expect(warning.payload.message).not.toContain('find /huge/path');
     fakeProc.stdout.write(`${JSON.stringify({ type: 'result', result: 'done' })}\n`);
     fakeProc.emit('close', 0);
     await run;

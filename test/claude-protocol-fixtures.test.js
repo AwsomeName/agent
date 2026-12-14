@@ -9,7 +9,7 @@ const {
   normalizeClaudeEvent,
 } = require('../src/claude-adapter');
 
-const fixturesRoot = path.join(__dirname, '..', 'fixtures', 'claude-code');
+const fixturesRoot = path.join(__dirname, 'fixtures', 'claude-code');
 
 function readJsonl(filePath) {
   return fs.readFileSync(filePath, 'utf8')

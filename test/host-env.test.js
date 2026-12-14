@@ -26,14 +26,14 @@ describe('host env loader', () => {
 
   test('buildDaemonEnv aligns daemon with host shell defaults', () => {
     const result = buildDaemonEnv({
-      HOME: '/home/lc',
+      HOME: '/home/test',
       PATH: '/usr/bin',
       CHATCC_MAX_CONCURRENT: '2',
     }, {
       loadHostEnv: () => ({
         source: '/bin/zsh -lic',
         env: {
-          PATH: '/home/lc/.npm-global/bin:/usr/bin',
+          PATH: '/home/test/.npm-global/bin:/usr/bin',
           ANTHROPIC_BASE_URL: 'https://open.bigmodel.cn/api/anthropic',
           ANTHROPIC_MODEL: 'glm-5.2',
           CHATCC_MAX_CONCURRENT: '9',
@@ -42,7 +42,7 @@ describe('host env loader', () => {
       }),
     });
 
-    expect(result.env.PATH).toBe('/home/lc/.npm-global/bin:/usr/bin');
+    expect(result.env.PATH).toBe('/home/test/.npm-global/bin:/usr/bin');
     expect(result.env.ANTHROPIC_BASE_URL).toBe('https://open.bigmodel.cn/api/anthropic');
     expect(result.env.ANTHROPIC_MODEL).toBe('glm-5.2');
     expect(result.env.CHATCC_MAX_CONCURRENT).toBe('2');
@@ -61,14 +61,14 @@ describe('host env loader', () => {
     ].join('\n'));
 
     const result = buildDaemonEnv({
-      HOME: '/home/lc',
+      HOME: '/home/test',
       PATH: '/usr/bin',
       CHATCC_MAX_CONCURRENT: '2',
     }, {
       loadHostEnv: () => ({
         source: '/bin/bash -lic',
         env: {
-          PATH: '/home/lc/.npm-global/bin:/usr/bin',
+          PATH: '/home/test/.npm-global/bin:/usr/bin',
         },
         attempts: [],
       }),

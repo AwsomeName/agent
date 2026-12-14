@@ -21,7 +21,6 @@ const CREATED_AT = 1774347609972;
 const OPERATION_ID = '019d1f5b-e774-7fe2-8588-000000000201';
 const FIXTURE = path.join(
   __dirname,
-  '..',
   'fixtures',
   'file-mutation-executor-crash-fixture.js'
 );

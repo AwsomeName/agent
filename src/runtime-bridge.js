@@ -33,6 +33,18 @@ class RuntimeBridge {
     }, {});
   }
 
+  activeSummary(limit = 5) {
+    const summaries = [];
+    const seen = new Set();
+    for (const bridge of this.bridges.values()) {
+      if (!bridge || seen.has(bridge) || typeof bridge.activeSummary !== 'function') continue;
+      seen.add(bridge);
+      summaries.push(...bridge.activeSummary(Math.max(0, limit - summaries.length)));
+      if (summaries.length >= limit) break;
+    }
+    return summaries.slice(0, limit);
+  }
+
   getActiveTurn(context = {}) {
     const sessionID = String(context.sessionID || '').trim();
     const runtimeID = String(context.runtimeID || '').trim();
@@ -120,7 +132,16 @@ class RuntimeBridge {
 
   async resolveToolApproval(controlContext, approved, options = {}) {
     const route = this._controlRoute(controlContext);
-    if (!route.bridge) return route.result;
+    if (!route.bridge) {
+      if (route.result?.code && route.result.code !== 'CONTROL_RUNTIME_BRIDGE_UNAVAILABLE') {
+        return route.result;
+      }
+      return controlRejected(
+        'CONTROL_NOT_PENDING',
+        'No pending Runtime permission request matches this App tool ID.',
+        false
+      );
+    }
     const args = [
       controlContext.controlID,
       approved,
@@ -132,14 +153,55 @@ class RuntimeBridge {
   }
 
   async resolveQuestionAnswer(controlContext, answers) {
-    const route = this._controlRoute(controlContext);
-    if (!route.bridge) return route.result;
-    return normalizeControlResult(await route.bridge.resolveQuestionAnswer?.(
-      controlContext.controlID,
-      answers,
-      controlContext.from,
-      controlContext.sessionID
-    ));
+    const bridges = this._questionControlBridges(controlContext);
+    if (bridges.length === 0) {
+      return controlRejected(
+        'CONTROL_RUNTIME_BRIDGE_UNAVAILABLE',
+        'No current or historical Bridge is available for this session.',
+        true
+      );
+    }
+    let notPending = controlRejected('CONTROL_NOT_PENDING');
+    for (const bridge of bridges) {
+      const args = [
+        controlContext.controlID,
+        answers,
+        controlContext.from,
+        controlContext.sessionID,
+      ];
+      if (controlContext.requestID || controlContext.traceID) {
+        args.push({ requestID: controlContext.requestID || '', traceID: controlContext.traceID || '' });
+      }
+      const result = normalizeControlResult(await bridge.resolveQuestionAnswer?.(...args));
+      if (result.code !== 'CONTROL_NOT_PENDING') return result;
+      notPending = result;
+    }
+    return notPending;
+  }
+
+  hasQuestionAnswerRoute(controlContext) {
+    return this._questionControlBridges(controlContext).length > 0;
+  }
+
+  _questionControlBridges(controlContext = {}) {
+    const sessionID = String(controlContext.sessionID || '').trim();
+    const runtimeID = String(controlContext.runtimeID || '').trim();
+    if (!sessionID || !runtimeID) return [];
+    const bridges = [];
+    const seen = new Set();
+    const add = (bridge) => {
+      if (!bridge || seen.has(bridge)) return;
+      seen.add(bridge);
+      bridges.push(bridge);
+    };
+    const active = this.sessionBridgeBindings.get(sessionID);
+    if (active?.runtimeID === runtimeID) add(this.bridges.get(active.bridgeKey));
+    const lifecycle = this.sessionLifecycleBindings.get(sessionID);
+    if (lifecycle?.runtimeID === runtimeID) {
+      for (const key of [...lifecycle.bridgeKeys].reverse()) add(this.bridges.get(key));
+    }
+    add(this.bridges.get(this.runtimeBridgeKeys.get(runtimeID)));
+    return bridges;
   }
 
   async handleUserText(from, content, sessionID, options = {}) {
@@ -213,19 +275,17 @@ class RuntimeBridge {
       inFlightCount: 1,
     };
     this.sessionBridgeBindings.set(sessionID, binding);
-    if (typeof bridge.closeSession === 'function') {
-      const lifecycle = this.sessionLifecycleBindings.get(sessionID) || {
-        runtimeID: runtime.id,
-        bridgeKeys: new Set(),
-      };
-      if (lifecycle.runtimeID !== runtime.id) {
-        throw new Error(
-          `Session lifecycle runtime mismatch: ${lifecycle.runtimeID} vs ${runtime.id}`
-        );
-      }
-      lifecycle.bridgeKeys.add(bridgeKey);
-      this.sessionLifecycleBindings.set(sessionID, lifecycle);
+    const lifecycle = this.sessionLifecycleBindings.get(sessionID) || {
+      runtimeID: runtime.id,
+      bridgeKeys: new Set(),
+    };
+    if (lifecycle.runtimeID !== runtime.id) {
+      throw new Error(
+        `Session lifecycle runtime mismatch: ${lifecycle.runtimeID} vs ${runtime.id}`
+      );
     }
+    lifecycle.bridgeKeys.add(bridgeKey);
+    this.sessionLifecycleBindings.set(sessionID, lifecycle);
     return { bridge, binding };
   }
 

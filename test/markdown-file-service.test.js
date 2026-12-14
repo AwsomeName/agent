@@ -40,6 +40,7 @@ describe('sessionless Markdown file service', () => {
       agentID: AGENT_ID,
       pairedClientIDs: new Set([CLIENT_ID]),
       executor,
+      chunkedSaveAvailable: true,
       homeDir: home,
     });
   });
@@ -191,7 +192,68 @@ describe('sessionless Markdown file service', () => {
     expect(sent.at(-1).payload.code).toBe('FILE_SIZE_LIMIT');
   });
 
-  test('advertises only the two Markdown capabilities and the byte limit', () => {
+  test('opens 256 KiB metadata and serves only fingerprint-bound download chunks', async () => {
+    const content = Buffer.alloc(7000, 0x61);
+    const firstChunk = content.subarray(0, 6144);
+    await fs.promises.writeFile(path.join(workspace, 'README.md'), content);
+    const openRequest = request('file_markdown_open_v4_request');
+    await service.handle(CLIENT_ID, openRequest);
+    const opened = sent.at(-1).payload;
+    expect(opened).toEqual(expect.objectContaining({
+      status: 'opened',
+      total_bytes: content.length,
+      chunk_size: 6144,
+      chunk_count: 2,
+      content_sha256: sha256(content),
+    }));
+    expect(opened.content_base64).toBeUndefined();
+    expect(opened.read_fingerprint).toMatch(/^[0-9a-f]{64}$/);
+
+    const download = {
+      cc_type: 'file_download_request',
+      v: 2,
+      min_v: 2,
+      download_v: 2,
+      authorization_scope: 'paired_workspace_markdown',
+      request_id: crypto.randomUUID(),
+      trace_id: crypto.randomUUID(),
+      agent_id: AGENT_ID,
+      workspace_id: openRequest.workspace_id,
+      workspace_path: workspace,
+      path: 'README.md',
+      read_operation_id: opened.read_operation_id,
+      read_fingerprint: opened.read_fingerprint,
+      file_identity: opened.file_identity,
+      content_sha256: opened.content_sha256,
+      total_bytes: opened.total_bytes,
+      chunk_size: opened.chunk_size,
+      chunk_count: opened.chunk_count,
+      chunk_index: 0,
+      offset: 0,
+    };
+    await service.handleBoundDownload(CLIENT_ID, download);
+    const chunk = sent.at(-1).payload;
+    expect(chunk).toEqual(expect.objectContaining({
+      status: 'ok',
+      download_v: 2,
+      read_fingerprint: opened.read_fingerprint,
+      chunk_index: 0,
+      chunk_sha256: sha256(firstChunk),
+    }));
+    expect(Buffer.from(chunk.content_base64, 'base64')).toEqual(firstChunk);
+
+    await service.handleBoundDownload(CLIENT_ID, {
+      ...download,
+      request_id: crypto.randomUUID(),
+      read_fingerprint: '0'.repeat(64),
+    });
+    expect(sent.at(-1).payload).toEqual(expect.objectContaining({
+      status: 'error',
+      code: 'FILE_CONTENT_UNSTABLE',
+    }));
+  });
+
+  test('advertises inline and bound chunked Markdown capabilities and limits', () => {
     const capability = service.capability();
     const meta = collectServerMeta({ markdownFileCapability: capability });
     const probe = collectCapabilityProbe({ markdownFileCapability: capability });
@@ -200,7 +262,11 @@ describe('sessionless Markdown file service', () => {
       const map = payload.capabilities.file ? payload.capability_map : payload.capabilities;
       expect(map.file_markdown_open_v3).toBe(true);
       expect(map.file_markdown_save_v3).toBe(true);
+      expect(map.file_markdown_open_v4).toBe(true);
+      expect(map.file_markdown_download_v2).toBe(true);
+      expect(map.file_markdown_save_chunked_v1).toBe(true);
       expect(payload.file_markdown_inline_max_bytes).toBe(4096);
+      expect(payload.file_markdown_chunked_max_bytes).toBe(256 * 1024);
     }
   });
 });

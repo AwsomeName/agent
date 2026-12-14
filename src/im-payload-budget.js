@@ -225,6 +225,23 @@ function compactSkillInventory(skillInventory) {
   };
 }
 
+const SERVER_META_CORE_FIELDS = Object.freeze([
+  'model_usage',
+  'cc_type', 'v', 'min_v', 'sender', 'seq',
+  'trace_id', 'traceId', 'request_id', 'agent_id', 'client_id',
+  'hostname', 'os', 'platform_mode',
+  'agentVersion', 'agent_version',
+  'protocolVersion', 'protocol_version', 'minProtocolVersion', 'min_protocol_version',
+  'runtime', 'runtime_label',
+  'runtime_capabilities', 'capabilities', 'capability_map',
+  'terminal_workspace_pty_status', 'terminal_workspace_pty_reason',
+  'file_mutation_protocol_version', 'file_mutation_fingerprint_version',
+  'file_mutation_status', 'file_mutation_reason', 'file_mutation_limits',
+  'file_create_status', 'file_create_reason',
+  'file_rename_status', 'file_rename_reason',
+  'file_markdown_inline_max_bytes', 'file_markdown_chunked_max_bytes',
+]);
+
 function compactServerMetaPayload(envelope, maxBytes = MAX_CUSTOM_DATA_BYTES) {
   const base = {
     ...envelope,
@@ -267,7 +284,7 @@ function compactServerMetaPayload(envelope, maxBytes = MAX_CUSTOM_DATA_BYTES) {
   };
   if (jsonBytes(smaller) <= maxBytes) return smaller;
 
-  return {
+  const minimal = {
     ...smaller,
     runtime_inventory: smaller.runtime_inventory && typeof smaller.runtime_inventory === 'object'
       ? {
@@ -291,6 +308,120 @@ function compactServerMetaPayload(envelope, maxBytes = MAX_CUSTOM_DATA_BYTES) {
       }
       : smaller.skill_inventory,
   };
+  if (jsonBytes(minimal) <= maxBytes) return minimal;
+
+  const core = Object.fromEntries(
+    SERVER_META_CORE_FIELDS
+      .filter(key => Object.prototype.hasOwnProperty.call(base, key))
+      .map(key => [key, base[key]])
+  );
+  core.payload_truncated = true;
+  core.payload_truncation_reason = 'server_meta_core_only';
+  return core;
+}
+
+function capabilityProbeRuntimeSummary(runtimeProbe) {
+  if (!runtimeProbe || typeof runtimeProbe !== 'object' || Array.isArray(runtimeProbe)) {
+    return runtimeProbe;
+  }
+  return {
+    version: runtimeProbe.version,
+    env_source: runtimeProbe.env_source,
+    env_file: runtimeProbe.env_file,
+    refresh_state: runtimeProbe.refresh_state,
+    checked_at: runtimeProbe.checked_at,
+    stale: runtimeProbe.stale,
+    count: runtimeProbe.count,
+  };
+}
+
+const CAPABILITY_PROBE_CORE_FIELDS = Object.freeze([
+  'model_usage',
+  'cc_type', 'v', 'min_v', 'sender', 'seq',
+  'trace_id', 'traceId', 'request_id', 'agent_id', 'client_id',
+  'status', 'code', 'message', 'error',
+  'agentVersion', 'agent_version',
+  'protocolVersion', 'protocol_version', 'minProtocolVersion', 'min_protocol_version',
+  'runtime', 'runtime_label',
+  'capabilities', 'capability_map', 'capability_list',
+  'terminal_workspace_pty_status', 'terminal_workspace_pty_reason',
+  'file_mutation_protocol_version', 'file_mutation_fingerprint_version',
+  'file_mutation_status', 'file_mutation_reason', 'file_mutation_limits',
+  'file_create_status', 'file_create_reason',
+  'file_rename_status', 'file_rename_reason',
+  'file_markdown_inline_max_bytes', 'file_markdown_chunked_max_bytes',
+]);
+
+function compactCapabilityProbePayload(envelope, maxBytes = MAX_CUSTOM_DATA_BYTES) {
+  const removedRuntimeDetails = Array.isArray(envelope.runtime_probe?.runtimes);
+  const base = {
+    ...envelope,
+    capability_probe_complete: envelope.capability_probe_complete !== false,
+    runtime_probe: capabilityProbeRuntimeSummary(envelope.runtime_probe),
+    ...(removedRuntimeDetails ? {
+      payload_truncated: true,
+      payload_truncation_reason: 'capability_probe_runtime_details_removed',
+    } : {}),
+  };
+  if (jsonBytes(base) <= maxBytes) return base;
+
+  const core = Object.fromEntries(
+    CAPABILITY_PROBE_CORE_FIELDS
+      .filter(key => Object.prototype.hasOwnProperty.call(base, key))
+      .map(key => [key, base[key]])
+  );
+  core.capability_probe_complete = base.capability_probe_complete !== false;
+  core.runtime_probe = capabilityProbeRuntimeSummary(base.runtime_probe);
+  core.payload_truncated = true;
+  core.payload_truncation_reason = 'capability_probe_core_only';
+  if (jsonBytes(core) <= maxBytes) return core;
+
+  const wasAlreadyIncomplete = base.capability_probe_complete === false;
+  const failure = {
+    cc_type: envelope.cc_type,
+    v: envelope.v,
+    min_v: envelope.min_v,
+    sender: envelope.sender,
+    seq: envelope.seq,
+    trace_id: envelope.trace_id,
+    request_id: envelope.request_id,
+    agentVersion: envelope.agentVersion,
+    protocolVersion: envelope.protocolVersion,
+    capability_probe_complete: false,
+    status: 'error',
+    code: wasAlreadyIncomplete && base.code ? base.code : 'CAPABILITY_PROBE_INCOMPLETE',
+    message: wasAlreadyIncomplete && (base.message || base.error)
+      ? (base.message || base.error)
+      : 'Capability probe core fields exceed the IM payload budget',
+    payload_truncated: true,
+    payload_truncation_reason: 'capability_probe_core_exceeds_budget',
+  };
+  if (jsonBytes(failure) <= maxBytes) return failure;
+
+  const minimumFailure = {
+    cc_type: envelope.cc_type,
+    v: envelope.v,
+    min_v: envelope.min_v,
+    request_id: envelope.request_id,
+    trace_id: envelope.trace_id || envelope.traceId,
+    agentVersion: envelope.agentVersion || envelope.agent_version,
+    protocolVersion: envelope.protocolVersion || envelope.protocol_version,
+    capability_probe_complete: false,
+    status: 'error',
+    code: wasAlreadyIncomplete && base.code ? base.code : 'CAPABILITY_PROBE_INCOMPLETE',
+  };
+  const minimumBytes = jsonBytes(minimumFailure);
+  if (minimumBytes <= maxBytes) return minimumFailure;
+
+  const error = new Error('Capability probe failure response exceeds IM custom payload budget');
+  error.code = 'IM_CAPABILITY_PROBE_FAILURE_TOO_LARGE';
+  error.request_id = envelope.request_id || '';
+  error.trace_id = envelope.trace_id || envelope.traceId || '';
+  error.agent_version = envelope.agentVersion || envelope.agent_version || '';
+  error.protocol_version = envelope.protocolVersion || envelope.protocol_version || envelope.v || '';
+  error.minimum_bytes = minimumBytes;
+  error.max_bytes = maxBytes;
+  throw error;
 }
 
 function truncateStringField(payload, key, maxBytes) {
@@ -305,9 +436,12 @@ function truncateStringField(payload, key, maxBytes) {
   return next;
 }
 
-function sanitizeKnownPayload(envelope) {
+function sanitizeKnownPayload(envelope, maxBytes = MAX_CUSTOM_DATA_BYTES) {
   const ccType = String(envelope.cc_type || '');
-  if (ccType === 'server_meta') return compactServerMetaPayload(envelope);
+  if (ccType === 'server_meta') return compactServerMetaPayload(envelope, maxBytes);
+  if (ccType === 'capability_probe_response') {
+    return compactCapabilityProbePayload(envelope, maxBytes);
+  }
   if (ccType === 'agent_tool') return sanitizeAgentToolPayload(envelope);
   if (ccType === 'agent_text') return truncateStringField(envelope, 'content', 7000);
   if (ccType === 'stream_chunk') return truncateStringField(envelope, 'delta', 7000);
@@ -424,7 +558,14 @@ function fitCoreTextPayload(envelope, key, maxBytes) {
 }
 
 function sanitizeOutgoingCustomMessage(envelope, maxBytes = MAX_CUSTOM_DATA_BYTES) {
-  const known = sanitizeKnownPayload(envelope);
+  // A usage page and its cursor are one transaction. Never shrink/drop records
+  // while returning a success-shaped page that could advance the client cursor.
+  if (envelope.cc_type === 'usage_sync_response' && jsonBytes(envelope) > maxBytes) {
+    const error = new Error('Usage sync page exceeds the transport budget');
+    error.code = 'USAGE_PAGE_TOO_LARGE';
+    throw error;
+  }
+  const known = sanitizeKnownPayload(envelope, maxBytes);
   const coreKey = coreTextField(String(known.cc_type || ''));
   if (coreKey && typeof known[coreKey] === 'string') {
     return fitCoreTextPayload(known, coreKey, maxBytes);

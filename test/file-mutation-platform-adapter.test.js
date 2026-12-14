@@ -28,7 +28,6 @@ const {
 
 const fixture = path.join(
   __dirname,
-  '..',
   'fixtures',
   'file-mutation-platform-adapter-crash-fixture.js'
 );

@@ -11,6 +11,7 @@ const { streamEndPushOptions } = require('./push-options');
 const { glmProxySdkSettingSources, glmProxySystemPrompt } = require('./glm-proxy-service');
 const { controlAccepted, controlRejected } = require('./control-result');
 const { prepareClaudeChildEnvAsync } = require('./claude-env');
+const { buildRuntimePermissionProfile } = require('./runtime-permission-profile');
 const {
   ClaudeBridge,
   __internal: {
@@ -56,10 +57,6 @@ const RESUME_RETRYABLE_STREAM_END_CODES = new Set([
 function envMs(name, fallback) {
   const value = Number(process.env[name]);
   return Number.isFinite(value) && value > 0 ? value : fallback;
-}
-
-function toolApprovalTimeoutMs() {
-  return envMs('CHATCC_TOOL_APPROVAL_TIMEOUT_MS', 60 * 1000);
 }
 
 function sdkQuestionAnswerTimeoutMs() {
@@ -140,32 +137,56 @@ function compactSdkValue(value, maxLen = 500) {
 }
 
 function sdkContentBlockDetail(block = {}) {
+  const inputKeys = block.input && typeof block.input === 'object' && !Array.isArray(block.input)
+    ? Object.keys(block.input).sort().join('|')
+    : '';
+  const contentTypes = Array.isArray(block.content)
+    ? [...new Set(block.content.map(item => String(item?.type || '')).filter(Boolean))].join('|')
+    : '';
   const detail = {
     type: String(block.type || ''),
     id: String(block.id || block.tool_use_id || ''),
     name: String(block.name || ''),
-    text: block.text ? compactSdkValue(block.text, 240) : '',
-    input: block.input ? compactSdkValue(block.input, 240) : '',
-    content: block.content ? compactSdkValue(block.content, 240) : '',
+    text_chars: typeof block.text === 'string' ? String(block.text.length) : '',
+    input_keys: inputKeys,
+    content_types: contentTypes,
     is_error: block.is_error === undefined ? '' : String(!!block.is_error),
   };
   return Object.fromEntries(Object.entries(detail).filter(([, value]) => value));
 }
 
 function sdkEventDetail(message = {}) {
+  const type = String(message.type || '');
   const content = Array.isArray(message?.message?.content) ? message.message.content : [];
+  const contentTypes = [...new Set(content.map(block => String(block?.type || '')).filter(Boolean))].join('|');
+  const toolNames = [...new Set(content
+    .filter(block => block?.type === 'tool_use')
+    .map(block => String(block?.name || ''))
+    .filter(Boolean))].join('|');
   const textBlocks = content
     .filter(block => block?.type === 'text' && block.text)
     .map(block => block.text)
     .join('\n');
+  const mayRecordContent = !['assistant', 'user', 'result'].includes(type);
+  const errorValue = message.error !== undefined
+    ? message.error
+    : type === 'error' && typeof message.message === 'string'
+      ? message.message
+      : '';
   const detail = {
     status: String(message.status || message.patch?.status || message.rate_limit_info?.status || ''),
     level: String(message.level || ''),
-    content: compactSdkValue(message.content || message.text || textBlocks || ''),
-    summary: compactSdkValue(message.summary || message.patch?.description || message.patch?.error || ''),
-    error: compactSdkValue(message.error || message.message || message.rate_limit_info?.errorCode || ''),
-    notification: compactSdkValue(message.notification || ''),
-    output: Array.isArray(message.output) ? compactSdkValue(message.output.join('\n')) : '',
+    content_types: contentTypes,
+    tool_names: toolNames,
+    content: mayRecordContent ? compactSdkValue(message.content || message.text || textBlocks || '') : '',
+    summary: mayRecordContent
+      ? compactSdkValue(message.summary || message.patch?.description || message.patch?.error || '')
+      : '',
+    error: compactSdkValue(errorValue || message.rate_limit_info?.errorCode || ''),
+    notification: mayRecordContent ? compactSdkValue(message.notification || '') : '',
+    output: mayRecordContent && Array.isArray(message.output)
+      ? compactSdkValue(message.output.join('\n'))
+      : '',
   };
   return Object.fromEntries(Object.entries(detail).filter(([, value]) => value));
 }
@@ -401,23 +422,8 @@ function sdkRuntimeMetadata(message = {}, extra = {}) {
   };
 }
 
-function sdkPermissionSettings() {
-  return {
-    permissions: {
-      ask: [
-        'Bash(*)',
-        'Read',
-        'Write',
-        'Edit',
-        'MultiEdit',
-        'Glob',
-        'Grep',
-        'WebSearch',
-        'WebFetch',
-      ],
-      defaultMode: 'default',
-    },
-  };
+function sdkPermissionSettings(permissions) {
+  return buildRuntimePermissionProfile(permissions, 'claude-code-sdk').settings;
 }
 
 class ClaudeSdkBridge extends ClaudeBridge {
@@ -447,6 +453,7 @@ class ClaudeSdkBridge extends ClaudeBridge {
         console.warn(`[Security] sdk tool_approval rejected: session does not own tool_use_id=${toolUseID}`);
         return controlRejected('CONTROL_SESSION_MISMATCH');
       }
+      permReq.settledByAppDecision = true;
       this._clearPendingPermissionRequest(permKey);
       const entry = this._activeProcesses.get(permReq.msgID);
       if (entry) {
@@ -459,17 +466,30 @@ class ClaudeSdkBridge extends ClaudeBridge {
         entry.lastTool = { ...(entry.lastTool || {}), state: approved ? 'approved_by_user' : 'denied_by_user', at: Date.now() };
       }
       permReq.resolve(approved
-        ? { behavior: 'allow', updatedInput: permReq.toolInput || {}, toolUseID: permReq.toolUseID }
-        : { behavior: 'deny', message: 'Tool execution denied by user', toolUseID: permReq.toolUseID });
+        ? { behavior: 'allow', updatedInput: permReq.toolInput || {}, toolUseID: permReq.runtimeToolID }
+        : { behavior: 'deny', message: 'Tool execution denied by user', toolUseID: permReq.runtimeToolID });
+      logUploader.collect('INFO', '[ChatTrace] sdk_runtime_permission_response_accepted', {
+        tag: 'ChatTrace',
+        request_id: entry?.requestID || '',
+        trace_id: entry?.traceID || '',
+        session_id: permReq.sessionID || '',
+        msg_id: permReq.msgID || '',
+        app_tool_use_id: permReq.toolUseID || '',
+        runtime_tool_id: permReq.runtimeToolID || '',
+        runtime_request_id: permReq.requestId || '',
+        approved,
+      });
       return controlAccepted();
     }
     return super.resolveToolApproval(toolUseID, approved, from, sessionID);
   }
 
-  resolveQuestionAnswer(toolUseID, answers, from, sessionID) {
+  resolveQuestionAnswer(toolUseID, answers, from, sessionID, options = {}) {
     const questionKey = this._findPendingControlKey(this._pendingSdkQuestionRequests, toolUseID, sessionID);
     const pending = questionKey ? this._pendingSdkQuestionRequests.get(questionKey) : null;
     if (!pending) {
+      const terminalResult = this._terminalQuestionAnswerResult(toolUseID, from, sessionID);
+      if (terminalResult) return terminalResult;
       console.warn(`[SdkBridge] question_answer rejected: no pending SDK question for tool_use_id=${toolUseID}`);
       return controlRejected('CONTROL_NOT_PENDING');
     }
@@ -491,6 +511,12 @@ class ClaudeSdkBridge extends ClaudeBridge {
         annotations: {},
       },
     });
+    this._rememberTerminalQuestion(pending, 'resolved', 'QUESTION_ANSWER_RESOLVED');
+    this._sendQuestionStatus(pending, 'resolved', {
+      reason_code: 'QUESTION_ANSWER_RESOLVED',
+      resolution: 'original_turn',
+      answer_request_id: options.requestID || '',
+    });
     return controlAccepted();
   }
 
@@ -506,6 +532,16 @@ class ClaudeSdkBridge extends ClaudeBridge {
   _settleSdkQuestionsForMessage(msgID, message = 'Claude SDK question was cancelled') {
     for (const [questionKey, pending] of this._pendingSdkQuestionRequests) {
       if (pending.msgID !== msgID) continue;
+      const cancelled = message === 'Question cancelled by user';
+      this._rememberTerminalQuestion(
+        pending,
+        cancelled ? 'cancelled' : 'ended',
+        cancelled ? 'QUESTION_CANCELLED' : 'QUESTION_ENDED'
+      );
+      this._sendQuestionStatus(pending, cancelled ? 'cancelled' : 'ended', {
+        reason_code: cancelled ? 'QUESTION_CANCELLED' : 'QUESTION_ENDED',
+        resolution: 'none',
+      });
       this._settleSdkQuestion(questionKey, {
         behavior: 'deny',
         message,
@@ -522,6 +558,23 @@ class ClaudeSdkBridge extends ClaudeBridge {
       msgID,
       questionReason
     );
+    const reason = options.reason || 'Claude SDK control request ended';
+    for (const [key, pending] of this._pendingPermissionRequests) {
+      if (pending.msgID !== msgID || typeof pending.resolve !== 'function') continue;
+      const cancelled = options.reason === 'Cancelled by user';
+      this._rememberTerminalToolApproval(
+        pending,
+        cancelled ? 'CONTROL_REQUEST_CANCELLED' : 'CONTROL_REQUEST_ENDED',
+        cancelled ? '该工具审批请求已取消。' : '该工具审批请求已经结束。'
+      );
+      pending.requestPermissionCardClose?.(reason);
+      this._clearPendingPermissionRequest(key);
+      pending.resolve({
+        behavior: 'deny',
+        message: reason,
+        toolUseID: pending.runtimeToolID,
+      });
+    }
     return super._settlePendingControlsForMessage(msgID, options);
   }
 
@@ -574,6 +627,7 @@ class ClaudeSdkBridge extends ClaudeBridge {
               ...payload,
             }, streamEndPushOptions(payload, sessionID, replyTo));
           } catch {}
+          this._releaseToolIDs(entry);
           this._activeProcesses.delete(msgID);
           resolve(1);
         });
@@ -596,6 +650,7 @@ class ClaudeSdkBridge extends ClaudeBridge {
     } = options;
 
     const spawnStartedAt = Date.now();
+    const permissionProfile = buildRuntimePermissionProfile(permissions, 'claude-code-sdk');
     const abortController = new AbortController();
     const claudeCommand = resolveClaudeCommand();
     const claudeCommandPath = await resolveCommandPath(claudeCommand);
@@ -610,6 +665,7 @@ class ClaudeSdkBridge extends ClaudeBridge {
       : await resolveClaudeSettingsForSdk(sdk, cwd || process.cwd());
     const envPolicy = await prepareClaudeChildEnvAsync(process.env, { resolvedSettings });
     const claudeEnv = envPolicy.env;
+    options.usageRun?.configure(claudeEnv);
     const settingSources = glmProxySdkSettingSources(claudeEnv);
     const glmSystemPrompt = glmProxySystemPrompt(claudeEnv);
     const claudeEnvDiag = collectClaudeEnvDiagnostics(claudeEnv);
@@ -694,6 +750,8 @@ class ClaudeSdkBridge extends ClaudeBridge {
       workspaceRestricted,
       usePermissionControl: true,
       sendStreamEnd,
+      adapter: 'sdk',
+      startedAt: Date.now(),
       finalResultText: '',
       textSinceLastTool: false,
       textSegmentIndex: 1,
@@ -708,6 +766,7 @@ class ClaudeSdkBridge extends ClaudeBridge {
       lastTool: null,
       lastToolResult: null,
       lastControlRequest: null,
+      toolMeta: new Map(),
       routeDiagnostics: routeDiag,
       replyState: createReplyState({ requestID: requestId, msgID, sessionID }),
       runtimeMetadata: {
@@ -728,10 +787,6 @@ class ClaudeSdkBridge extends ClaudeBridge {
     if (fallbackContext) {
       safeContent = `${fallbackContext}\n\nCurrent user message:\n${safeContent}`;
     }
-    if (workspaceRestricted && cwd) {
-      safeContent = `[System: You are restricted to working ONLY within the directory ${cwd}. Do not read, write, or access files outside this directory.]\n\n${safeContent}`;
-    }
-
     console.log('[Bridge] Claude SDK route:', formatClaudeRouteDiagnostics(routeDiag));
     logUploader.collect('INFO', '[ChatTrace] claude_sdk_query_prepare', {
       tag: 'ChatTrace',
@@ -861,9 +916,13 @@ class ClaudeSdkBridge extends ClaudeBridge {
             },
           } : {}),
           abortController,
+          ...(options.usageRun ? { includePartialMessages: true } : {}),
           resume: claudeSessionId || undefined,
-          permissionMode: 'default',
-          settings: sdkPermissionSettings(),
+          permissionMode: permissionProfile.permissionMode || 'default',
+          ...(permissionProfile.settings ? { settings: permissionProfile.settings } : {}),
+          ...(permissionProfile.allowDangerouslySkipPermissions
+            ? { allowDangerouslySkipPermissions: true }
+            : {}),
           canUseTool: (toolName, toolInput, permissionOptions) => this._sdkCanUseTool({
             toolName,
             toolInput,
@@ -881,6 +940,7 @@ class ClaudeSdkBridge extends ClaudeBridge {
       });
 
       for await (const message of stream) {
+        options.usageRun?.observe(message);
         const entry = this._activeProcesses.get(msgID);
         if (entry) {
           const summary = this._summarizeSdkMessage(message);
@@ -917,10 +977,11 @@ class ClaudeSdkBridge extends ClaudeBridge {
     }
 
     const activeEntry = this._activeProcesses.get(msgID);
-    this._settleSdkQuestionsForMessage(msgID, 'Claude SDK query ended before the question was answered');
-    for (const [key, pending] of this._pendingPermissionRequests) {
-      if (pending.msgID === msgID) this._clearPendingPermissionRequest(key);
-    }
+    this._settlePendingControlsForMessage(msgID, {
+      reason: abortController.signal.aborted
+        ? 'Claude SDK query was cancelled'
+        : 'Claude SDK query ended before approval was answered',
+    });
     this._toolUseBlockQueue.delete(msgID);
     this._askedQuestionIds.delete(msgID);
     await streamBuffer.end();
@@ -966,7 +1027,9 @@ class ClaudeSdkBridge extends ClaudeBridge {
     if (exitCode !== 0 && claudeSessionId && onResumeFailed) {
       onResumeFailed();
     }
+    this._releaseToolIDs(activeEntry);
     this._activeProcesses.delete(msgID);
+    if (options.usageRun && abortController.signal.aborted) options.usageRun.outcome = 'interrupted';
     logUploader.collect(exitCode === 0 ? 'INFO' : 'WARN', '[ChatTrace] ended claude sdk', {
       tag: 'ChatTrace',
       request_id: requestId,
@@ -996,10 +1059,11 @@ class ClaudeSdkBridge extends ClaudeBridge {
       sendStreamEnd,
       requestId,
     } = context;
-    const toolUseID = permissionOptions.toolUseID || crypto.randomUUID();
-    const controlRequestID = permissionOptions.requestId || toolUseID;
+    const runtimeToolUseID = permissionOptions.toolUseID || crypto.randomUUID();
+    const controlRequestID = permissionOptions.requestId || runtimeToolUseID;
+    const appToolUseID = this._appToolUseID(msgID, runtimeToolUseID, controlRequestID);
+    const toolUseID = toolName === 'AskUserQuestion' ? runtimeToolUseID : appToolUseID;
     const entry = this._activeProcesses.get(msgID);
-    const policy = classifyToolPolicy(toolName, toolInput, cwd);
     const inputSummary = summarizeToolInput(toolName, toolInput);
     const resolvedPaths = this._resolvedToolPaths(toolName, toolInput, cwd);
 
@@ -1036,6 +1100,12 @@ class ClaudeSdkBridge extends ClaudeBridge {
           const pending = this._pendingSdkQuestionRequests.get(questionKey);
           if (!pending) return;
           this._pendingSdkQuestionRequests.delete(questionKey);
+          this._rememberTerminalQuestion(pending, 'expired', 'QUESTION_ANSWER_TIMEOUT');
+          this._sendQuestionStatus(pending, 'expired', {
+            reason_code: 'QUESTION_ANSWER_TIMEOUT',
+            resolution: 'none',
+            expired_at: new Date().toISOString(),
+          });
           const active = this._activeProcesses.get(msgID);
           const error = `等待用户选择超过 ${Math.round(timeoutMs / 1000)} 秒，已中止本次回复。`;
           sendStreamEnd?.({
@@ -1057,6 +1127,8 @@ class ClaudeSdkBridge extends ClaudeBridge {
           sessionID,
           questions,
           toolInput,
+          permissions,
+          turnRequestID: requestId,
           resolve,
           timer,
         });
@@ -1080,70 +1152,72 @@ class ClaudeSdkBridge extends ClaudeBridge {
       return decisionPromise;
     }
 
-    if (workspaceRestricted && cwd) {
-      const validation = await this._validateToolWorkspace(toolName, toolInput, cwd);
-      if (!validation.ok) {
-        await this.imClient.sendCustomMessage(replyTo, 'agent_tool', {
-          msg_id: msgID,
-          session_id: sessionID,
-          request_id: requestId,
-          trace_id: entry?.traceID || '',
-          traceId: entry?.traceID || '',
-          tool: toolName,
-          input: toolInput,
-          tool_use_id: toolUseID,
-          state: 'denied',
-          ...(resolvedPaths.length > 0 ? { resolved_paths: resolvedPaths } : {}),
-          workspace_violation: validation.workspaceViolation,
-          workspace_error_code: validation.code,
-          tool_category: 'high_risk',
-          risk_level: 'blocked',
-          approval_reason: validation.workspaceViolation
-            ? '工具路径超出工作区限制，Agent 已直接拒绝'
-            : 'Bash 语法无法可靠证明受工作区约束，Agent 已安全拒绝',
-        }).catch(() => {});
-        return {
-          behavior: 'deny',
-          code: validation.code,
-          message: validation.message,
-          toolUseID,
-        };
-      }
-    }
+    const pendingKey = this._controlKey(sessionID, appToolUseID);
+    let permissionCardSendStarted = false;
+    let permissionCardSendSettled = false;
+    let permissionCardTerminalRequested = false;
+    let permissionCardTerminalOutput = 'Runtime permission request ended.';
+    let terminalCardSent = false;
+    const closeVisiblePermissionCard = async () => {
+      if (!permissionCardSendStarted || !permissionCardTerminalRequested || terminalCardSent) return;
+      terminalCardSent = true;
+      await this.imClient.sendCustomMessage(replyTo, 'agent_tool', {
+        msg_id: msgID,
+        session_id: sessionID,
+        request_id: requestId,
+        trace_id: entry?.traceID || '',
+        traceId: entry?.traceID || '',
+        tool: toolName,
+        input: toolInput,
+        tool_use_id: appToolUseID,
+        state: 'failed',
+        requires_approval: false,
+        output: permissionCardTerminalOutput,
+      }).catch((error) => {
+        console.warn(`[SdkBridge] failed to close ended permission card: ${error.message || String(error)}`);
+      });
+    };
+    const requestPermissionCardClose = (reason) => {
+      permissionCardTerminalRequested = true;
+      if (reason) permissionCardTerminalOutput = String(reason);
+      return permissionCardSendSettled ? closeVisiblePermissionCard() : Promise.resolve();
+    };
+    let pendingRecord;
+    const decisionPromise = new Promise((resolve) => {
+      const settleOnRuntimeAbort = () => {
+        const pending = this._clearPendingPermissionRequest(pendingKey);
+        if (!pending) return;
+        void requestPermissionCardClose('Runtime permission request ended.');
+        this._rememberTerminalToolApproval(
+          pending,
+          'CONTROL_REQUEST_ENDED',
+          'Runtime permission request has ended.'
+        );
+        resolve({ behavior: 'deny', message: 'Runtime permission request ended', toolUseID: runtimeToolUseID });
+      };
+      permissionOptions.signal?.addEventListener?.('abort', settleOnRuntimeAbort, { once: true });
+      pendingRecord = {
+        requestId: controlRequestID,
+        msgID,
+        replyTo,
+        sessionID,
+        resolve,
+        toolName,
+        toolInput,
+        toolUseID: appToolUseID,
+        runtimeToolID: runtimeToolUseID,
+        abortSignal: permissionOptions.signal,
+        abortListener: settleOnRuntimeAbort,
+        requestPermissionCardClose,
+        settledByAppDecision: false,
+      };
+      this._pendingPermissionRequests.set(pendingKey, pendingRecord);
+      if (permissionOptions.signal?.aborted) settleOnRuntimeAbort();
+    });
 
-    const needsApproval = this._requiresApprovalForTool(toolName, toolInput, permissions, cwd);
-    if (!needsApproval) {
-      if (entry) {
-        const now = Date.now();
-        entry.lastControlRequest = {
-          requestId: controlRequestID,
-          toolName: toolName || '',
-          behavior: 'auto_allow',
-          at: now,
-        };
-        entry.lastTool = { ...(entry.lastTool || {}), state: 'approved_by_policy', at: now };
-        markSdkProgress(entry, now);
-      }
-      return { behavior: 'allow', updatedInput: toolInput, toolUseID };
+    if (this._pendingPermissionRequests.get(pendingKey) !== pendingRecord) {
+      return decisionPromise;
     }
-
-    const approvalTimeoutMs = toolApprovalTimeoutMs();
-    const expiresAt = Date.now() + approvalTimeoutMs;
-    await this.imClient.sendCustomMessage(replyTo, 'agent_tool', {
-      msg_id: msgID,
-      session_id: sessionID,
-      request_id: requestId,
-      tool: toolName,
-      input: toolInput,
-      tool_use_id: toolUseID,
-      state: 'pending',
-      requires_approval: true,
-      ...(resolvedPaths.length > 0 ? { resolved_paths: resolvedPaths } : {}),
-      tool_category: policy.toolCategory,
-      risk_level: policy.riskLevel,
-      approval_reason: permissionOptions.description || policy.approvalReason,
-      expires_at: expiresAt,
-    }).catch(() => {});
 
     if (entry) {
       const now = Date.now();
@@ -1157,52 +1231,66 @@ class ClaudeSdkBridge extends ClaudeBridge {
       markSdkProgress(entry, now);
     }
 
-    return new Promise((resolve) => {
-      const pendingKey = this._controlKey(sessionID, toolUseID);
-      const timer = setTimeout(() => {
-        const pending = this._clearPendingPermissionRequest(pendingKey);
-        if (!pending) return;
-        const active = this._activeProcesses.get(msgID);
-        if (active) {
-          active.lastControlRequest = {
-            requestId: controlRequestID,
-            toolName: toolName || '',
-            behavior: 'approval_timeout',
-            at: Date.now(),
-          };
-          active.lastTool = { ...(active.lastTool || {}), state: 'approval_timeout', at: Date.now() };
-        }
-        const error = `等待工具授权超过 ${Math.round(approvalTimeoutMs / 1000)} 秒，已中止本次回复。`;
-        if (sendStreamEnd) {
-          sendStreamEnd({
-            exit_code: 1,
-            code: 'TOOL_APPROVAL_TIMEOUT',
-            error,
-            ...diagnosticFields(active),
-          }).catch(() => {});
-        }
-        active?.abortController?.abort(new Error(error));
-        resolve({ behavior: 'deny', message: 'Tool approval timeout', toolUseID });
-      }, approvalTimeoutMs);
-      timer.unref?.();
-      this._pendingPermissionRequests.set(pendingKey, {
-        requestId: controlRequestID,
-        msgID,
-        replyTo,
-        sessionID,
-        timer,
-        resolve,
-        toolName,
-        toolInput,
-        toolUseID,
+    try {
+      permissionCardSendStarted = true;
+      await this.imClient.sendCustomMessage(replyTo, 'agent_tool', {
+        msg_id: msgID,
+        session_id: sessionID,
+        request_id: requestId,
+        trace_id: entry?.traceID || '',
+        traceId: entry?.traceID || '',
+        tool: toolName,
+        input: toolInput,
+        tool_use_id: appToolUseID,
+        state: 'pending',
+        requires_approval: true,
+        ...(resolvedPaths.length > 0 ? { resolved_paths: resolvedPaths } : {}),
+        ...(permissionOptions.description ? { approval_reason: permissionOptions.description } : {}),
       });
-    });
+      permissionCardSendSettled = true;
+      if (this._pendingPermissionRequests.get(pendingKey) !== pendingRecord) {
+        await closeVisiblePermissionCard();
+        return decisionPromise;
+      }
+      logUploader.collect('INFO', '[ChatTrace] sdk_runtime_permission_forwarded', {
+        tag: 'ChatTrace',
+        request_id: requestId,
+        trace_id: entry?.traceID || '',
+        session_id: sessionID,
+        msg_id: msgID,
+        app_tool_use_id: appToolUseID,
+        runtime_tool_id: runtimeToolUseID,
+        runtime_request_id: controlRequestID,
+        tool_name: toolName || '',
+      });
+    } catch (error) {
+      permissionCardSendSettled = true;
+      const message = `Tool approval request could not be delivered: ${error.message || String(error)}`;
+      const pending = this._clearPendingPermissionRequest(pendingKey);
+      if (pendingRecord.settledByAppDecision) return decisionPromise;
+      await requestPermissionCardClose(message);
+      if (pending) {
+        this._rememberTerminalToolApproval(
+          pending,
+          'CONTROL_CARD_DELIVERY_FAILED',
+          '工具审批卡片发送失败，请求已经结束。'
+        );
+      }
+      pending?.resolve?.({ behavior: 'deny', message, toolUseID: runtimeToolUseID });
+      entry?.abortController?.abort(new Error(message));
+      return decisionPromise;
+    }
+    return decisionPromise;
   }
 
   async _handleSdkMessage(message, context) {
     const { onClaudeSessionId, msgID } = context;
     this._recordSdkEventTrace(message, context);
     switch (message?.type) {
+      // Partial events are consumed by the usage observer. Existing assistant
+      // handling remains the sole owner of visible text/tool content.
+      case 'stream_event':
+        break;
       case 'system':
         if (message.subtype === 'init') {
           this._handleSystemEvent({

@@ -65,6 +65,7 @@ function normalizeFileChangeItem(item = {}) {
 
 class CodexJsonlParser {
   constructor(options = {}) {
+    this.onUsageEvent = options.onUsageEvent;
     this.runtime = options.runtime || 'codex';
     this.runtimeVersion = options.runtimeVersion || '';
     this.model = options.model || '';
@@ -101,6 +102,8 @@ class CodexJsonlParser {
   }
 
   consumeEvent(event = {}) {
+    // Observe before any UI/network adaptation; usage must survive disconnects.
+    try { this.onUsageEvent?.(event); } catch {}
     const type = String(event.type || '');
     const item = event.item || {};
     const actions = [];

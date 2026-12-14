@@ -7,7 +7,7 @@ const {
   RECEIPT_RETENTION_MS,
 } = require('../src/file-mutation-state-store');
 
-const fixture = path.join(__dirname, '..', 'fixtures', 'file-mutation-state-store-crash-fixture.js');
+const fixture = path.join(__dirname, 'fixtures', 'file-mutation-state-store-crash-fixture.js');
 const agentID = 'agent_file_mutation_crash_fixture';
 
 function storeOptions(stateDir) {

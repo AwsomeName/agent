@@ -77,7 +77,7 @@ describe('CCLink Studio Remote protocol facade', () => {
     expect(routeToAction('POST', '/cclink-studio/v1/runtime/session')).toBe('runtime.session');
   });
 
-  test('capability probe reports CCLink Studio protocol surface and runtime probe', () => {
+  test('capability probe reports core capabilities and leaves runtime details to the dedicated probe', () => {
     const result = runtime.capabilityProbe(principal, 'trace-cap');
     expect(result.ok).toBe(true);
     expect(result).toMatchObject({
@@ -97,7 +97,19 @@ describe('CCLink Studio Remote protocol facade', () => {
       runtime_probe: true,
       runtime_session_stream: true,
     }));
-    expect(result.runtime_probe.runtimes).toEqual(expect.any(Array));
+    expect(result.runtime_probe).toEqual({
+      version: 1,
+      refresh_state: expect.any(String),
+      checked_at: null,
+      stale: expect.any(Boolean),
+      count: expect.any(Number),
+    });
+    const detailedRuntimeProbe = runtime.runtimeProbe(principal, {}, 'trace-runtime-details').runtime_probe;
+    expect(detailedRuntimeProbe).toEqual(expect.objectContaining({
+      env_source: 'runtime_registry',
+      env_file: '',
+      runtimes: expect.any(Array),
+    }));
     expect(result.event_types).toEqual(expect.arrayContaining([
       'text',
       'thinking',
@@ -118,6 +130,31 @@ describe('CCLink Studio Remote protocol facade', () => {
       product: 'cclink.studio',
       protocol_version: 1,
     }));
+    expect(result.server_meta.runtime_inventory).toEqual(expect.objectContaining({
+      count: expect.any(Number),
+      stale: expect.any(Boolean),
+    }));
+    expect(result.server_meta.runtime_inventory).not.toHaveProperty('runtimes');
+    expect(result.server_meta).not.toHaveProperty('runtime_version');
+    expect(result.server_meta).not.toHaveProperty('runtime_adapter');
+    expect(result.server_meta).not.toHaveProperty('runtime_adapter_status');
+    expect(result.server_meta).not.toHaveProperty('runtime_adapter_reason');
+    expect(result.server_meta).not.toHaveProperty('claudeVersion');
+    expect(result.server_meta.runtimes).toEqual(expect.any(Array));
+    for (const runtimeMeta of result.server_meta.runtimes) {
+      expect(runtimeMeta).not.toHaveProperty('command');
+      expect(runtimeMeta).not.toHaveProperty('command_resolved_path');
+      expect(runtimeMeta).not.toHaveProperty('env_file');
+      expect(runtimeMeta).not.toHaveProperty('preflight_error');
+    }
+  });
+
+  test('server:meta cannot read detailed runtime diagnostics without runtime:probe', () => {
+    const metaOnly = runtime.authenticate(mockToken(root, 'server:meta'), { allowMockToken: true });
+    expect(runtime.serverMeta(metaOnly, 'trace-meta-only').server_meta.runtime_inventory)
+      .not.toHaveProperty('runtimes');
+    expect(() => runtime.runtimeProbe(metaOnly, {}, 'trace-probe-denied'))
+      .toThrow(/runtime:probe/);
   });
 
   test('denies paths outside token workspace roots with a debuggable reason', async () => {

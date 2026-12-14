@@ -35,6 +35,7 @@ const descriptor = {
   command: process.execPath,
   args: [fakeServer],
 };
+const BARE_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 function createMockIM() {
   const messages = [];
@@ -178,6 +179,7 @@ function createPermissionControllerFactory(observed, options = {}) {
             { optionId: `allow-always-${currentSequence}`, kind: 'allow_always', name: 'Always allow' },
             { optionId: `reject-${currentSequence}`, kind: 'reject_once', name: 'Reject once' },
           ],
+          ...(options.permissionRequestExtras || {}),
         }, {
           waitForResponseCommit: () => committed.promise,
         });
@@ -209,8 +211,8 @@ function createPermissionControllerFactory(observed, options = {}) {
 }
 
 describe('ACP V1 protocol prototype', () => {
-  test('repository 0.8.45 retains the request-bound Stop convergence implementation', () => {
-    expect(require('../package.json').version).toBe('0.8.45');
+  test('repository 0.8.51 retains the request-bound Stop convergence implementation', () => {
+    expect(require('../package.json').version).toBe('0.8.51');
     expect(typeof AcpBridge.prototype.cancelGeneration).toBe('function');
     expect(typeof AcpBridge.prototype._cancelActiveTurn).toBe('function');
     expect(typeof AcpBridge.prototype._sendStreamEnd).toBe('function');
@@ -515,7 +517,8 @@ describe('ACP V1 protocol prototype', () => {
     expect(tools.every(message => (
       message.payload.request_id === 'request-duplicate-tools'
       && message.payload.trace_id === 'trace-duplicate-tools'
-      && message.payload.tool_use_id === 'tool-duplicate'
+      && BARE_UUID.test(message.payload.tool_use_id)
+      && message.payload.tool_use_id === tools[0].payload.tool_use_id
     ))).toBe(true);
     expect(traces.some(line => (
       line.includes('action=tool_updates_coalesced')
@@ -646,7 +649,8 @@ describe('ACP V1 protocol prototype', () => {
     expect(visibleUpdates).toHaveLength(expectedType === 'agent_status' ? 1 : 2);
     expect(visibleUpdates.every(message => message.ccType === expectedType)).toBe(true);
     expect(visibleUpdates.every(message => (
-      message.payload.tool_use_id === `tool-${toolKind}`
+      BARE_UUID.test(message.payload.tool_use_id)
+      && message.payload.tool_use_id === visibleUpdates[0].payload.tool_use_id
       && message.payload.tool_kind === toolKind
     ))).toBe(true);
     if (expectedStatus) {
@@ -722,7 +726,7 @@ describe('ACP V1 protocol prototype', () => {
       runtime_session_id: 'silent-long-runtime',
       last_acp_update_type: 'tool_call',
       last_tool: expect.objectContaining({
-        tool_use_id: 'silent-think',
+        tool_use_id: expect.stringMatching(BARE_UUID),
         tool_kind: 'think',
         status: 'in_progress',
       }),
@@ -1647,7 +1651,7 @@ describe('ACP V1 protocol prototype', () => {
     ));
     expect(pendingCard.payload).toMatchObject({
       session_id: 'session-permission',
-      tool_use_id: 'shared-tool-id',
+      tool_use_id: expect.stringMatching(BARE_UUID),
       tool: 'Write',
       input: { file_path: '/tmp/approval.txt' },
       state: 'pending',
@@ -1657,10 +1661,10 @@ describe('ACP V1 protocol prototype', () => {
     });
 
     await expect(bridge.resolveToolApproval(
-      'shared-tool-id', approved, 'wrong-owner', 'session-permission'
+      pendingCard.payload.tool_use_id, approved, 'wrong-owner', 'session-permission'
     )).resolves.toMatchObject({ ok: false, code: 'CONTROL_SESSION_OWNER_MISMATCH' });
     await expect(bridge.resolveToolApproval(
-      'shared-tool-id', approved, 'owner-1', 'session-permission', { explicitUserDecision: true }
+      pendingCard.payload.tool_use_id, approved, 'owner-1', 'session-permission', { explicitUserDecision: true }
     )).resolves.toMatchObject({
       ok: true,
       delivered: true,
@@ -1673,7 +1677,7 @@ describe('ACP V1 protocol prototype', () => {
     });
     expect(im.messages.some(message => (
       message.ccType === 'agent_tool'
-      && message.payload.tool_use_id === 'shared-tool-id'
+      && message.payload.tool_use_id === pendingCard.payload.tool_use_id
       && message.payload.state === expectedDecisionState
     ))).toBe(true);
     expect(im.messages.filter(message => message.ccType === 'stream_end')).toHaveLength(1);
@@ -1695,8 +1699,11 @@ describe('ACP V1 protocol prototype', () => {
       message.ccType === 'agent_tool' && message.payload.requires_approval === true
     )));
 
+    const appToolUseID = im.messages.find(message => (
+      message.ccType === 'agent_tool' && message.payload.requires_approval === true
+    )).payload.tool_use_id;
     await expect(bridge.resolveToolApproval(
-      'shared-tool-id', true, 'owner-1', 'session-app-policy', { explicitUserDecision: false }
+      appToolUseID, true, 'owner-1', 'session-app-policy', { explicitUserDecision: false }
     )).resolves.toMatchObject({
       ok: true,
       delivered: true,
@@ -1750,8 +1757,9 @@ describe('ACP V1 protocol prototype', () => {
       payload.session_id === 'session-permission-retry'
       && payload.request_id === 'request-permission-retry'
       && payload.trace_id === 'trace-permission-retry'
-      && payload.tool_use_id === 'shared-tool-id'
-      && payload.expires_at === approvalAttempts[0].expires_at
+      && BARE_UUID.test(payload.tool_use_id)
+      && payload.tool_use_id === approvalAttempts[0].tool_use_id
+      && payload.expires_at === undefined
     ))).toBe(true);
     expect(traces.filter(line => line.includes('action=permission_card_send_failed'))).toHaveLength(2);
     expect(traces.some(line => (
@@ -1764,7 +1772,7 @@ describe('ACP V1 protocol prototype', () => {
     ))).toBe(true);
 
     await expect(bridge.resolveToolApproval(
-      'shared-tool-id', true, 'owner-1', 'session-permission-retry'
+      approvalAttempts[0].tool_use_id, true, 'owner-1', 'session-permission-retry'
     )).resolves.toMatchObject({ ok: true, runtime_option_id: 'allow-1' });
     await turn;
     expect(observed[0].outcome).toEqual({
@@ -1867,7 +1875,7 @@ describe('ACP V1 protocol prototype', () => {
       initialToolStatus: 'in_progress',
       omitPermissionStatus: true,
     }],
-  ])('projects %s as a pending App approval with an expiry', async (_label, shape) => {
+  ])('projects %s as a pending App approval without inventing an expiry', async (_label, shape) => {
     const im = createMockIM();
     const observed = [];
     const bridge = new AcpBridge(im, {
@@ -1888,10 +1896,10 @@ describe('ACP V1 protocol prototype', () => {
     expect(approval.payload).toMatchObject({
       state: 'pending',
       requires_approval: true,
-      expires_at: expect.any(Number),
     });
+    expect(approval.payload).not.toHaveProperty('expires_at');
     await expect(bridge.resolveToolApproval(
-      'shared-tool-id', true, 'owner-1', 'session-kimi-permission'
+      approval.payload.tool_use_id, true, 'owner-1', 'session-kimi-permission'
     )).resolves.toMatchObject({ ok: true, runtime_option_id: 'allow-1' });
     await turn;
     expect(observed[0].outcome).toEqual({
@@ -1900,79 +1908,43 @@ describe('ACP V1 protocol prototype', () => {
     await bridge.killAll();
   });
 
-  test('expires an unanswered App permission after committing cancelled to ACP', async () => {
+  test('ignores non-standard ACP expiry-like fields and accepts a later App decision', async () => {
     const im = createMockIM();
-    const events = [];
-    const permissionCommit = createDeferred();
-    const promptCancelled = createDeferred();
-    let permissionOutcome = null;
+    const observed = [];
     const bridge = new AcpBridge(im, {
       descriptor,
       maxConcurrency: 1,
-      toolApprovalTimeoutMs: 20,
-      cancelGraceMs: 100,
-      controllerFactory: (_runtimeDescriptor, callbacks) => ({
-        sessionID: 'runtime-permission-timeout',
-        async start({ onRuntimeSessionId }) {
-          onRuntimeSessionId?.('runtime-permission-timeout');
-          return { sessionId: 'runtime-permission-timeout', initialize: { protocolVersion: 1 } };
-        },
-        async prompt() {
-          permissionOutcome = await callbacks.onPermissionRequest({
-            sessionId: 'runtime-permission-timeout',
-            toolCall: {
-              toolCallId: 'tool-permission-timeout',
-              title: 'Run command',
-              kind: 'execute',
-              status: 'in_progress',
-            },
-            options: [
-              { optionId: 'allow-timeout', kind: 'allow_once', name: 'Allow once' },
-              { optionId: 'reject-timeout', kind: 'reject_once', name: 'Reject once' },
-            ],
-          }, {
-            waitForResponseCommit: () => permissionCommit.promise,
-          });
-          events.push('permission_cancelled');
-          permissionCommit.resolve();
-          events.push('permission_committed');
-          await promptCancelled.promise;
-          return { stopReason: 'cancelled' };
-        },
-        async cancel() {
-          events.push('session_cancel');
-          promptCancelled.resolve();
-          return true;
-        },
-        async close() {
-          promptCancelled.resolve();
+      controllerFactory: createPermissionControllerFactory(observed, {
+        permissionRequestExtras: {
+          expiresAt: Date.now() + 10,
+          deadline: Date.now() + 10,
         },
       }),
     });
 
-    await bridge.handleUserText('owner-1', 'use a tool', 'session-permission-timeout', {
-      requestId: 'request-permission-timeout',
+    const turn = bridge.handleUserText('owner-1', 'use a tool', 'session-nonstandard-expiry', {
+      requestId: 'request-nonstandard-expiry',
     });
-
-    expect(permissionOutcome).toEqual({ outcome: { outcome: 'cancelled' } });
-    expect(events).toEqual([
-      'permission_cancelled',
-      'permission_committed',
-      'session_cancel',
-    ]);
-    expect(im.messages.find(message => (
+    await waitFor(() => im.messages.some(message => (
       message.ccType === 'agent_tool' && message.payload.requires_approval === true
-    )).payload).toMatchObject({
-      state: 'pending',
-      expires_at: expect.any(Number),
+    )));
+    await new Promise(resolve => setTimeout(resolve, 30));
+
+    const approval = im.messages.find(message => (
+      message.ccType === 'agent_tool' && message.payload.requires_approval === true
+    ));
+    expect(approval.payload).not.toHaveProperty('expires_at');
+    expect(im.messages.filter(message => message.ccType === 'stream_end')).toHaveLength(0);
+    await expect(bridge.resolveToolApproval(
+      approval.payload.tool_use_id,
+      true,
+      'owner-1',
+      'session-nonstandard-expiry'
+    )).resolves.toMatchObject({ ok: true, runtime_option_id: 'allow-1' });
+    await turn;
+    expect(observed[0].outcome).toEqual({
+      outcome: { outcome: 'selected', optionId: 'allow-1' },
     });
-    expect(im.messages.filter(message => message.ccType === 'stream_end')).toEqual([
-      expect.objectContaining({ payload: expect.objectContaining({
-        code: 'TOOL_APPROVAL_TIMEOUT',
-        final_state: 'runtime_error',
-        exit_code: 1,
-      }) }),
-    ]);
     await bridge.killAll();
   });
 
@@ -2002,6 +1974,39 @@ describe('ACP V1 protocol prototype', () => {
     });
   });
 
+  test.each([
+    ['duplicate allow_once', [
+      { optionId: 'allow-1', kind: 'allow_once', name: 'Allow once' },
+      { optionId: 'allow-2', kind: 'allow_once', name: 'Allow again' },
+      { optionId: 'reject-1', kind: 'reject_once', name: 'Reject once' },
+    ]],
+    ['duplicate reject_once', [
+      { optionId: 'allow-1', kind: 'allow_once', name: 'Allow once' },
+      { optionId: 'reject-1', kind: 'reject_once', name: 'Reject once' },
+      { optionId: 'reject-2', kind: 'reject_once', name: 'Reject again' },
+    ]],
+    ['ambiguous shared option id', [
+      { optionId: 'same', kind: 'allow_once', name: 'Allow once' },
+      { optionId: 'same', kind: 'reject_once', name: 'Reject once' },
+    ]],
+  ])('fails closed for %s', async (_label, permissionOptions) => {
+    const im = createMockIM();
+    const observed = [];
+    const bridge = new AcpBridge(im, {
+      descriptor,
+      controllerFactory: createPermissionControllerFactory(observed, { permissionOptions }),
+    });
+
+    await bridge.handleUserText('owner-1', 'use a tool', `session-${_label}`, {
+      requestId: `request-${_label}`,
+    });
+
+    expect(observed[0].outcome).toEqual({ outcome: { outcome: 'cancelled' } });
+    expect(im.messages.find(message => message.ccType === 'stream_end').payload.code)
+      .toBe('ACP_PERMISSION_OPTIONS_UNSUPPORTED');
+    await bridge.killAll();
+  });
+
   test('isolates identical ACP tool ids by ChatCC session', async () => {
     const im = createMockIM();
     const observed = [];
@@ -2018,7 +2023,6 @@ describe('ACP V1 protocol prototype', () => {
     });
     await waitFor(() => im.messages.filter(message => (
       message.ccType === 'agent_tool'
-      && message.payload.tool_use_id === 'shared-tool-id'
       && message.payload.requires_approval === true
     )).length === 2);
     const cardA = im.messages.find(message => (
@@ -2035,9 +2039,12 @@ describe('ACP V1 protocol prototype', () => {
     const recordB = observed.find(item => item.runtimeSessionID === cardB.payload.runtime_session_id);
     const suffixA = recordA.runtimeSessionID.split('-').pop();
     const suffixB = recordB.runtimeSessionID.split('-').pop();
+    expect(cardA.payload.tool_use_id).toMatch(BARE_UUID);
+    expect(cardB.payload.tool_use_id).toMatch(BARE_UUID);
+    expect(cardA.payload.tool_use_id).not.toBe(cardB.payload.tool_use_id);
 
     await expect(bridge.resolveToolApproval(
-      'shared-tool-id', true, 'owner-1', 'session-a', { explicitUserDecision: true }
+      cardA.payload.tool_use_id, true, 'owner-1', 'session-a', { explicitUserDecision: true }
     )).resolves.toMatchObject({ ok: true, runtime_option_id: `allow-${suffixA}` });
     expect(recordA.outcome).toEqual({
       outcome: { outcome: 'selected', optionId: `allow-${suffixA}` },
@@ -2045,7 +2052,7 @@ describe('ACP V1 protocol prototype', () => {
     expect(recordB.outcome).toBeNull();
 
     await expect(bridge.resolveToolApproval(
-      'shared-tool-id', false, 'owner-1', 'session-b', { explicitUserDecision: true }
+      cardB.payload.tool_use_id, false, 'owner-1', 'session-b', { explicitUserDecision: true }
     )).resolves.toMatchObject({ ok: true, runtime_option_id: `reject-${suffixB}` });
     await Promise.all([turnA, turnB]);
     expect(recordB.outcome).toEqual({
@@ -2068,15 +2075,18 @@ describe('ACP V1 protocol prototype', () => {
     await waitFor(() => im.messages.some(message => (
       message.ccType === 'agent_tool' && message.payload.requires_approval === true
     )));
+    const appToolUseID = im.messages.find(message => (
+      message.ccType === 'agent_tool' && message.payload.requires_approval === true
+    )).payload.tool_use_id;
 
     const first = bridge.resolveToolApproval(
-      'shared-tool-id', true, 'owner-1', 'session-duplicate', { explicitUserDecision: true }
+      appToolUseID, true, 'owner-1', 'session-duplicate', { explicitUserDecision: true }
     );
     const duplicate = bridge.resolveToolApproval(
-      'shared-tool-id', true, 'owner-1', 'session-duplicate', { explicitUserDecision: true }
+      appToolUseID, true, 'owner-1', 'session-duplicate', { explicitUserDecision: true }
     );
     await expect(bridge.resolveToolApproval(
-      'shared-tool-id', false, 'owner-1', 'session-duplicate', { explicitUserDecision: true }
+      appToolUseID, false, 'owner-1', 'session-duplicate', { explicitUserDecision: true }
     )).resolves.toMatchObject({ ok: false, code: 'CONTROL_ALREADY_RESOLVED' });
     await expect(Promise.all([first, duplicate])).resolves.toEqual([
       expect.objectContaining({ ok: true, runtime_option_id: 'allow-1' }),
@@ -2092,10 +2102,12 @@ describe('ACP V1 protocol prototype', () => {
   test('settles pending permission as cancelled before delivering session cancel', async () => {
     const im = createMockIM();
     const observed = [];
+    const onToolApprovalTerminal = jest.fn();
     const bridge = new AcpBridge(im, {
       descriptor,
       maxConcurrency: 1,
       controllerFactory: createPermissionControllerFactory(observed),
+      onToolApprovalTerminal,
     });
     const turn = bridge.handleUserText('owner-1', 'use a tool', 'session-stop-permission', {
       requestId: 'request-stop-permission',
@@ -2103,6 +2115,9 @@ describe('ACP V1 protocol prototype', () => {
     await waitFor(() => im.messages.some(message => (
       message.ccType === 'agent_tool' && message.payload.requires_approval === true
     )));
+    const appToolUseID = im.messages.find(message => (
+      message.ccType === 'agent_tool' && message.payload.requires_approval === true
+    )).payload.tool_use_id;
 
     await expect(bridge.cancelGeneration(
       'session-stop-permission', 'owner-1'
@@ -2110,6 +2125,15 @@ describe('ACP V1 protocol prototype', () => {
     await turn;
 
     expect(observed[0].outcome).toEqual({ outcome: { outcome: 'cancelled' } });
+    expect(onToolApprovalTerminal).toHaveBeenCalledWith(expect.objectContaining({
+      from: 'owner-1',
+      sessionID: 'session-stop-permission',
+      toolUseID: appToolUseID,
+      result: expect.objectContaining({
+        ok: false,
+        code: 'CONTROL_REQUEST_CANCELLED',
+      }),
+    }));
     expect(im.messages.filter(message => message.ccType === 'stream_end')).toEqual([
       expect.objectContaining({
         payload: expect.objectContaining({
@@ -2157,7 +2181,7 @@ describe('ACP V1 protocol prototype', () => {
       requestId: 'request-stop-write-failure',
     });
     await waitFor(() => im.messages.some(message => (
-      message.ccType === 'agent_tool' && message.payload.tool_use_id === 'tool-stop-write-failure'
+      message.ccType === 'agent_tool' && message.payload.requires_approval === true
     )));
 
     await expect(bridge.cancelGeneration(
@@ -2204,11 +2228,14 @@ describe('ACP V1 protocol prototype', () => {
       requestId: 'request-write-failure',
     });
     await waitFor(() => im.messages.some(message => (
-      message.ccType === 'agent_tool' && message.payload.tool_use_id === 'tool-write-failure'
+      message.ccType === 'agent_tool' && message.payload.requires_approval === true
     )));
+    const appToolUseID = im.messages.find(message => (
+      message.ccType === 'agent_tool' && message.payload.requires_approval === true
+    )).payload.tool_use_id;
 
     await expect(bridge.resolveToolApproval(
-      'tool-write-failure', true, 'owner-1', 'session-write-failure', { explicitUserDecision: true }
+      appToolUseID, true, 'owner-1', 'session-write-failure', { explicitUserDecision: true }
     )).resolves.toMatchObject({
       ok: false,
       delivered: false,

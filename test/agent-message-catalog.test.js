@@ -8,7 +8,7 @@ const {
 describe('Agent production message catalog', () => {
   test('covers every registered handler exactly once', () => {
     const routerSource = fs.readFileSync(
-      path.join(__dirname, '..', '..', 'agent', 'src', 'agent-message-router.js'),
+      path.join(__dirname, '..', 'src', 'agent-message-router.js'),
       'utf8'
     );
     const registrationBlocks = [...routerSource.matchAll(/register\(\[([\s\S]*?)\],/g)]

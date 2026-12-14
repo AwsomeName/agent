@@ -7,7 +7,7 @@ const {
   utilityWorkerEnv,
 } = require('../src/utility-worker-supervisor');
 
-const fixturePath = path.join(__dirname, '..', 'fixtures', 'utility-worker-fixture.js');
+const fixturePath = path.join(__dirname, 'fixtures', 'utility-worker-fixture.js');
 
 function createSupervisor(options = {}) {
   return new UtilityWorkerSupervisor({
@@ -388,7 +388,7 @@ describe('UtilityWorkerSupervisor', () => {
 
   test('runs skill inventory in the production utility worker', async () => {
     const supervisor = new UtilityWorkerSupervisor({
-      workerPath: path.join(__dirname, '..', '..', 'agent', 'src', 'utility-worker.js'),
+      workerPath: path.join(__dirname, '..', 'src', 'utility-worker.js'),
       logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn() },
     });
     try {
@@ -403,7 +403,7 @@ describe('UtilityWorkerSupervisor', () => {
 
   test('discovers runtime PATH and config in the production worker', async () => {
     const supervisor = new UtilityWorkerSupervisor({
-      workerPath: path.join(__dirname, '..', '..', 'agent', 'src', 'utility-worker.js'),
+      workerPath: path.join(__dirname, '..', 'src', 'utility-worker.js'),
       logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn() },
     });
     try {

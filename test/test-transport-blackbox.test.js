@@ -1,4 +1,4 @@
-const { spawnSync } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -255,7 +255,7 @@ describe('Agent JSONL test transport black-box', () => {
     const runtimeCall = calls.find(line => line.includes('--output-format\tstream-json'));
     expect(runtimeCall).toBeTruthy();
     expect(runtimeCall).toContain('--input-format\tstream-json');
-    expect(runtimeCall).toContain('--dangerously-skip-permissions');
+    expect(runtimeCall).toContain('--permission-prompt-tool');
     expect(runtimeCall).not.toContain('\t-p');
 
     fs.rmSync(home, { recursive: true, force: true });
@@ -298,7 +298,7 @@ describe('Agent JSONL test transport black-box', () => {
     fs.rmSync(home, { recursive: true, force: true });
   });
 
-  realPtyTest('routes persistent workspace PTY through the shared test transport manager', () => {
+  realPtyTest('routes persistent workspace PTY through the shared test transport manager', async () => {
     const { home, workspace, env } = createHarness({
       CHATCC_WORKSPACES: '',
     });
@@ -307,53 +307,72 @@ describe('Agent JSONL test transport black-box', () => {
     env.CHATCC_TEST_NODE_PTY_MODULE = TEST_NODE_PTY_MODULE;
     const canonicalWorkspace = fs.realpathSync(workspace);
     const shellPIDFile = path.join(workspace, 'pty-shell.pid');
-    const result = runTransport({
-      cwd: workspace,
-      env,
-      timeout: 20_000,
-      inputLines: [
-        {
-          from: 'test-client',
-          data: {
-            cc_type: 'session_create',
-            request_id: 'pty-session-create',
-            session_id: 'pty-session',
-            workspace_id: workspaceID(canonicalWorkspace),
-            workspace_path: canonicalWorkspace,
-            workspace_restricted: true,
-            project_mode: 'remote_workspace',
-            runtime: 'claude_code',
-          },
+    const child = spawn(process.execPath, [CLI, 'test-transport'], {
+      cwd: workspace, env, timeout: 20_000, stdio: ['pipe', 'pipe', 'inherit'],
+    });
+    const closed = require('events').once(child, 'close');
+    const lines = require('readline').createInterface({ input: child.stdout });
+    const send = messages => {
+      for (const message of messages) child.stdin.write(JSON.stringify(message) + '\n');
+    };
+    send([
+      {
+        from: 'test-client',
+        data: {
+          cc_type: 'session_create',
+          request_id: 'pty-session-create',
+          session_id: 'pty-session',
+          workspace_id: workspaceID(canonicalWorkspace),
+          workspace_path: canonicalWorkspace,
+          workspace_restricted: true,
+          project_mode: 'remote_workspace',
+          runtime: 'claude_code',
         },
-        {
-          from: 'test-client',
-          data: {
-            cc_type: 'terminal_pty_open',
-            v: 2,
-            min_v: 2,
-            request_id: 'pty-open',
-            trace_id: 'pty-open-trace',
-            agent_id: 'chatcc-test-agent',
-            terminal_id: 'pty-blackbox-terminal',
-            session_id: 'pty-session',
-            workspace_id: workspaceID(canonicalWorkspace),
-            workspace_path: canonicalWorkspace,
-            cols: 100,
-            rows: 30,
-            pty_protocol_version: 1,
-          },
+      },
+      {
+        from: 'test-client',
+        data: {
+          cc_type: 'terminal_pty_open',
+          v: 2,
+          min_v: 2,
+          request_id: 'pty-open',
+          trace_id: 'pty-open-trace',
+          agent_id: 'chatcc-test-agent',
+          terminal_id: 'pty-blackbox-terminal',
+          session_id: 'pty-session',
+          workspace_id: workspaceID(canonicalWorkspace),
+          workspace_path: canonicalWorkspace,
+          cols: 100,
+          rows: 30,
+          pty_protocol_version: 1,
         },
-        {
-          from: 'test-client',
-          data: {
-            cc_type: 'terminal_pty_input',
-            trace_id: 'pty-input-trace',
-            terminal_id: 'pty-blackbox-terminal',
-            input_seq: 1,
-            data: `printf "__PTY_PWD__:%s\\n" "$PWD"; printf '%s' "$$" > "${shellPIDFile}"\r`,
-          },
+      },
+      {
+        from: 'test-client',
+        data: {
+          cc_type: 'terminal_pty_input',
+          trace_id: 'pty-input-trace',
+          terminal_id: 'pty-blackbox-terminal',
+          input_seq: 1,
+          data: `printf '%s' "$$" > "${shellPIDFile}"; printf "__PTY_PWD__:%s\\n" "$PWD"\r`,
         },
-        { type: 'sleep', ms: 300 },
+      },
+    ]);
+    // A cold shell may echo input well before executing it. Close only once
+    // the workspace marker has actually arrived, even across output chunks.
+    const outbound = [];
+    let output = '';
+    let closing = false;
+    for await (const line of lines) {
+      const event = JSON.parse(line);
+      expect(event.type).not.toBe('drain_timeout');
+      if (event.type !== 'outbound') continue;
+      outbound.push(event);
+      if (event.cc_type !== 'terminal_pty_output' || closing) continue;
+      output += event.payload.data;
+      if (!output.includes(`__PTY_PWD__:${canonicalWorkspace}`)) continue;
+      closing = true;
+      send([
         {
           from: 'test-client',
           data: {
@@ -369,12 +388,10 @@ describe('Agent JSONL test transport black-box', () => {
           timeout_ms: 5000,
         },
         { type: 'shutdown' },
-      ],
-    });
-
-    expect(result.status).toBe(0);
-    const events = parseJsonLines(result.stdout);
-    const outbound = events.filter(event => event.type === 'outbound');
+      ]);
+      child.stdin.end();
+    }
+    expect((await closed)[0]).toBe(0);
     expect(outbound).toContainEqual(expect.objectContaining({
       to: 'test-client',
       cc_type: 'terminal_pty_open_response',
@@ -400,12 +417,11 @@ describe('Agent JSONL test transport black-box', () => {
         terminal_seq: expect.any(Number),
       }),
     }));
-    expect(events).not.toContainEqual(expect.objectContaining({ type: 'drain_timeout' }));
     const shellPID = Number(fs.readFileSync(shellPIDFile, 'utf8').trim());
     expect(Number.isInteger(shellPID) && shellPID > 0).toBe(true);
     expect(() => process.kill(shellPID, 0)).toThrow();
     fs.rmSync(home, { recursive: true, force: true });
-  });
+  }, 25_000);
 
   test('persists paired-channel file mutation receipts across test transport restart', () => {
     const { home, workspace, env } = createHarness({
@@ -717,10 +733,15 @@ describe('Agent JSONL test transport black-box', () => {
         }),
         runtime_probe: expect.objectContaining({
           version: 1,
-          runtimes: expect.any(Array),
         }),
+        capability_probe_complete: true,
       }),
     }));
+    const capabilityResponse = outbound.find(event => (
+      event.cc_type === 'capability_probe_response'
+      && event.payload?.request_id === 'req-capability-jsonl'
+    ));
+    expect(capabilityResponse.payload.runtime_probe).not.toHaveProperty('runtimes');
 
     fs.rmSync(home, { recursive: true, force: true });
   });
@@ -754,16 +775,17 @@ describe('Agent JSONL test transport black-box', () => {
           },
         },
         {
-          type: 'wait_for_outbound',
-          match: { cc_type: 'agent_tool', request_id: 'req-approval', tool_use_id: 'tool-approve-1' },
-        },
-        {
+          type: 'tool_approval_for_outbound',
           from: 'ipad-client',
+          match: {
+            cc_type: 'agent_tool',
+            request_id: 'req-approval',
+            state: 'pending',
+            requires_approval: true,
+          },
           data: {
-            cc_type: 'tool_approval_response',
             session_id: 'sess-approval',
             request_id: 'req-approval-allow',
-            tool_use_id: 'tool-approve-1',
             approved: true,
           },
         },
@@ -779,7 +801,7 @@ describe('Agent JSONL test transport black-box', () => {
       payload: expect.objectContaining({
         request_id: 'req-approval',
         session_id: 'sess-approval',
-        tool_use_id: 'tool-approve-1',
+        tool_use_id: expect.stringMatching(/^[0-9a-f-]{36}$/i),
         state: 'pending',
         requires_approval: true,
       }),
@@ -831,26 +853,32 @@ describe('Agent JSONL test transport black-box', () => {
           },
         },
         {
-          type: 'wait_for_outbound',
-          match: { cc_type: 'agent_tool', request_id: 'req-approval-owner', tool_use_id: 'tool-approve-1' },
-        },
-        {
+          type: 'tool_approval_for_outbound',
           from: 'iphone-client',
+          match: {
+            cc_type: 'agent_tool',
+            request_id: 'req-approval-owner',
+            state: 'pending',
+            requires_approval: true,
+          },
           data: {
-            cc_type: 'tool_approval_response',
             session_id: 'sess-approval-owner',
             request_id: 'req-wrong-approval',
-            tool_use_id: 'tool-approve-1',
             approved: true,
           },
         },
         {
+          type: 'tool_approval_for_outbound',
           from: 'ipad-client',
+          match: {
+            cc_type: 'agent_tool',
+            request_id: 'req-approval-owner',
+            state: 'pending',
+            requires_approval: true,
+          },
           data: {
-            cc_type: 'tool_approval_response',
             session_id: 'sess-approval-owner',
             request_id: 'req-owner-approval',
-            tool_use_id: 'tool-approve-1',
             approved: true,
           },
         },

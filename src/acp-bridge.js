@@ -5,6 +5,7 @@ const { getVersion } = require('./version');
 const { controlAccepted, controlRejected } = require('./control-result');
 const { AcpProcessConnection } = require('./acp/process-launcher');
 const { acpError } = require('./acp/sdk');
+const { RuntimeToolIDMap } = require('./runtime-tool-id-map');
 
 const DEFAULT_CANCEL_GRACE_MS = 5_000;
 const DEFAULT_CONTROL_RECEIPT_TTL_MS = 10 * 60 * 1_000;
@@ -12,7 +13,6 @@ const DEFAULT_MAX_CONTROL_RECEIPTS = 256;
 const DEFAULT_LONG_RUNNING_WARNING_MS = 60_000;
 const DEFAULT_LONG_RUNNING_THROTTLE_MS = 60_000;
 const DEFAULT_RUNTIME_STALLED_MS = 3 * 60_000;
-const DEFAULT_TOOL_APPROVAL_TIMEOUT_MS = 60_000;
 const DEFAULT_TOOL_PROGRESS_WINDOW_MS = 1_000;
 const DEFAULT_MAX_TOOL_PROGRESS_EVENTS_PER_WINDOW = 10;
 const DEFAULT_PERMISSION_CARD_RETRY_DELAYS_MS = Object.freeze([200, 500, 1_000]);
@@ -161,7 +161,7 @@ function acpToolPayload(update, previous = {}, requiresApproval = false) {
     requires_approval: requiresApproval,
     requires_explicit_approval: false,
     tool_category: mapping.category,
-    risk_level: requiresApproval ? 'high' : 'medium',
+    risk_level: 'medium',
     title,
     summary,
   };
@@ -171,9 +171,6 @@ function acpToolPayload(update, previous = {}, requiresApproval = false) {
   if (output) payload.output = output;
   if (status === 'completed') payload.exit_code = 0;
   if (status === 'failed') payload.exit_code = 1;
-  if (requiresApproval) {
-    payload.approval_reason = 'ACP runtime requires an App permission decision.';
-  }
   return { merged: { ...merged, kind: toolKind }, eventType: 'tool', payload };
 }
 
@@ -239,6 +236,9 @@ class AcpBridge {
     if (!options.descriptor) throw new TypeError('AcpBridge requires a runtime descriptor.');
     this.imClient = imClient;
     this.descriptor = options.descriptor;
+    this._onToolApprovalTerminal = typeof options.onToolApprovalTerminal === 'function'
+      ? options.onToolApprovalTerminal
+      : null;
     this._controllerFactory = options.controllerFactory
       || ((descriptor, controllerOptions) => new AcpProcessConnection(descriptor, controllerOptions));
     this._controllerOptions = options.controllerOptions || {};
@@ -252,11 +252,6 @@ class AcpBridge {
     this._toolCallsBySession = new Map();
     this._pendingPermissionRequests = new Map();
     this._permissionCommitTimeoutMs = options.permissionCommitTimeoutMs || 10_000;
-    const configuredApprovalTimeoutMs = Number(options.toolApprovalTimeoutMs);
-    this._toolApprovalTimeoutMs = Number.isFinite(configuredApprovalTimeoutMs)
-      && configuredApprovalTimeoutMs > 0
-      ? configuredApprovalTimeoutMs
-      : envMs('CHATCC_TOOL_APPROVAL_TIMEOUT_MS', DEFAULT_TOOL_APPROVAL_TIMEOUT_MS);
     this._cancelGraceMs = options.cancelGraceMs ?? DEFAULT_CANCEL_GRACE_MS;
     this._controlReceiptTtlMs = options.controlReceiptTtlMs || DEFAULT_CONTROL_RECEIPT_TTL_MS;
     this._maxControlReceipts = options.maxControlReceipts || DEFAULT_MAX_CONTROL_RECEIPTS;
@@ -540,6 +535,7 @@ class AcpBridge {
       lastProgressAt: startedAt,
       lastAcpUpdateType: 'turn_started',
       lastTool: null,
+      toolIDs: new RuntimeToolIDMap(),
       lastLongRunningStatusAt: 0,
       longRunningTimer: null,
       longRunningSendInFlight: false,
@@ -747,6 +743,8 @@ class AcpBridge {
       if (!entry.terminationUnconfirmed && this._activeTurns.get(sessionID) === entry) {
         this._activeTurns.delete(sessionID);
       }
+      entry.toolIDs.clear();
+      this._toolCallsBySession.delete(sessionID);
     }
   }
 
@@ -789,13 +787,18 @@ class AcpBridge {
     }
     entry.lastEventAt = Date.now();
     entry.lastAcpUpdateType = 'session/request_permission';
-    const toolUseID = String(toolCall.toolCallId || '');
-    const allowOnce = options.find(option => option?.kind === 'allow_once' && option.optionId);
-    const rejectOnce = options.find(option => option?.kind === 'reject_once' && option.optionId);
-    if (!toolUseID || !allowOnce || !rejectOnce) {
+    const runtimeToolUseID = String(toolCall.toolCallId || '');
+    const allowOnceOptions = options.filter(option => option?.kind === 'allow_once' && option.optionId);
+    const rejectOnceOptions = options.filter(option => option?.kind === 'reject_once' && option.optionId);
+    const allowOnce = allowOnceOptions[0];
+    const rejectOnce = rejectOnceOptions[0];
+    if (!runtimeToolUseID
+        || allowOnceOptions.length !== 1
+        || rejectOnceOptions.length !== 1
+        || String(allowOnce.optionId) === String(rejectOnce.optionId)) {
       entry.controlError = acpError(
         'ACP_PERMISSION_OPTIONS_UNSUPPORTED',
-        'ACP runtime did not provide both allow_once and reject_once permission options.'
+        'ACP runtime must provide exactly one unambiguous allow_once and reject_once option.'
       );
       return { outcome: { outcome: 'cancelled' } };
     }
@@ -807,6 +810,7 @@ class AcpBridge {
       return { outcome: { outcome: 'cancelled' } };
     }
 
+    const toolUseID = entry.toolIDs.appIDFor({ runtimeToolID: runtimeToolUseID });
     const key = permissionKey(chatSessionID, toolUseID);
     if (this._pendingPermissionRequests.has(key)) {
       entry.controlError = acpError(
@@ -818,7 +822,6 @@ class AcpBridge {
 
     let resolveRuntime;
     const outcomePromise = new Promise(resolve => { resolveRuntime = resolve; });
-    const expiresAt = Date.now() + this._toolApprovalTimeoutMs;
     const pending = {
       key,
       entry,
@@ -826,17 +829,17 @@ class AcpBridge {
       chatSessionID,
       runtimeSessionID: entry.runtimeSessionID,
       toolUseID,
+      runtimeToolUseID,
       allowOnceID: String(allowOnce.optionId),
       rejectOnceID: String(rejectOnce.optionId),
       waitForResponseCommit: delivery.waitForResponseCommit,
       resolveRuntime,
       decisionStarted: false,
-      expiresAt,
       timer: null,
     };
     this._pendingPermissionRequests.set(key, pending);
     try {
-      await this._sendPermissionCard(entry, toolCall, expiresAt);
+      await this._sendPermissionCard(entry, toolCall);
     } catch (error) {
       this._pendingPermissionRequests.delete(key);
       entry.controlError = acpError(
@@ -846,115 +849,7 @@ class AcpBridge {
       );
       return { outcome: { outcome: 'cancelled' } };
     }
-    if (this._pendingPermissionRequests.get(key) === pending && !pending.decisionStarted) {
-      const remainingApprovalMs = Math.max(1, expiresAt - Date.now());
-      pending.timer = setTimeout(() => {
-        void this._expirePermissionRequest(pending).catch((error) => {
-          console.error(
-            `[ACPControl] permission_timeout_failed runtime=${this.descriptor.id} `
-            + `session=${chatSessionID} request=${entry.requestID} trace=${entry.traceID} `
-            + `tool=${toolUseID} code=${error?.code || 'ACP_PERMISSION_TIMEOUT_FAILED'}`
-          );
-        });
-      }, remainingApprovalMs);
-      pending.timer.unref?.();
-    }
     return outcomePromise;
-  }
-
-  async _expirePermissionRequest(pending) {
-    if (this._pendingPermissionRequests.get(pending.key) !== pending
-        || pending.decisionStarted) return false;
-
-    pending.decisionStarted = true;
-    clearTimeout(pending.timer);
-    pending.timer = null;
-    const timeoutSeconds = Math.max(1, Math.ceil(this._toolApprovalTimeoutMs / 1_000));
-    const timeoutError = acpError(
-      'TOOL_APPROVAL_TIMEOUT',
-      `等待工具授权超过 ${timeoutSeconds} 秒，已中止本次回复。`
-    );
-    pending.entry.controlError = timeoutError;
-
-    const committed = Promise.resolve(pending.waitForResponseCommit());
-    pending.resolveRuntime({ outcome: { outcome: 'cancelled' } });
-    let responseCommitted = false;
-    try {
-      await withControlCommitTimeout(committed, this._permissionCommitTimeoutMs);
-      responseCommitted = true;
-      console.log(
-        `[ACPControl] permission_timeout_committed runtime=${this.descriptor.id} `
-        + `session=${pending.chatSessionID} runtime_session=${pending.runtimeSessionID} `
-        + `request=${pending.entry.requestID} trace=${pending.entry.traceID} `
-        + `tool=${pending.toolUseID}`
-      );
-    } catch (error) {
-      console.error(
-        `[ACPControl] permission_timeout_commit_failed runtime=${this.descriptor.id} `
-        + `session=${pending.chatSessionID} runtime_session=${pending.runtimeSessionID} `
-        + `request=${pending.entry.requestID} trace=${pending.entry.traceID} `
-        + `tool=${pending.toolUseID} code=${error?.code || 'ACP_PERMISSION_DELIVERY_FAILED'}`
-      );
-    } finally {
-      if (this._pendingPermissionRequests.get(pending.key) === pending) {
-        this._pendingPermissionRequests.delete(pending.key);
-      }
-    }
-
-    await this._sendToolUpdate(pending.entry, {
-      sessionUpdate: 'tool_call_update',
-      toolCallId: pending.toolUseID,
-      status: 'failed',
-      rawOutput: 'Tool approval timed out.',
-    }, false).catch(() => {});
-
-    const controller = this._controllers.get(pending.chatSessionID);
-    if (!controller) return true;
-    if (!responseCommitted) {
-      return this._forceCloseTimedOutPermission(pending, controller, timeoutError);
-    }
-
-    let cancelDelivered = false;
-    try {
-      cancelDelivered = await controller.cancel();
-    } catch {}
-    if (cancelDelivered
-        && await waitForSettlement(pending.entry.turnSettled, this._cancelGraceMs)) {
-      return true;
-    }
-    return this._forceCloseTimedOutPermission(pending, controller, timeoutError);
-  }
-
-  async _forceCloseTimedOutPermission(pending, controller, timeoutError) {
-    const entry = pending.entry;
-    entry.forceClosePromise = Promise.resolve().then(() => controller.close(timeoutError));
-    this._logTurn(entry, 'permission_timeout_force_close', {
-      pid: controller.process?.pid,
-      update: 'controller_close',
-      status: timeoutError.code,
-      tool: pending.toolUseID,
-    });
-    try {
-      await entry.forceClosePromise;
-    } catch (error) {
-      entry.terminationUnconfirmed = true;
-      entry.terminationError = error;
-      entry.forceClosePromise = null;
-      console.error(
-        `[ACPControl] permission_timeout_termination_unconfirmed runtime=${this.descriptor.id} `
-        + `session=${pending.chatSessionID} runtime_session=${pending.runtimeSessionID} `
-        + `request=${entry.requestID} trace=${entry.traceID} tool=${pending.toolUseID} `
-        + `code=${error?.code || 'ACP_PROCESS_TERMINATION_FAILED'}`
-      );
-      throw error;
-    }
-    entry.terminationUnconfirmed = false;
-    entry.terminationError = null;
-    entry.resolveTerminationConfirmed();
-    if (this._controllers.get(pending.chatSessionID) === controller) {
-      this._controllers.delete(pending.chatSessionID);
-    }
-    return true;
   }
 
   async cancelGeneration(sessionID, from, options = {}) {
@@ -1159,7 +1054,12 @@ class AcpBridge {
       );
     }
 
-    this._settlePendingPermissions(entry.sessionID, { outcome: { outcome: 'cancelled' } });
+    this._settlePendingPermissions(
+      entry.sessionID,
+      { outcome: { outcome: 'cancelled' } },
+      false,
+      controlRejected('CONTROL_REQUEST_CANCELLED', '该工具审批请求已取消。', false)
+    );
     entry.forceClosePromise = Promise.resolve().then(() => controller.close(forceReason));
     this._logTurn(entry, 'force_close_start', {
       pid: controller.process?.pid,
@@ -1246,6 +1146,16 @@ class AcpBridge {
     );
   }
 
+  _rememberTerminalToolApproval(pending, result) {
+    if (!this._onToolApprovalTerminal || !pending?.toolUseID) return;
+    this._onToolApprovalTerminal({
+      from: pending.from || '',
+      sessionID: pending.chatSessionID || '',
+      toolUseID: pending.toolUseID,
+      result,
+    });
+  }
+
   async _deliverPermissionDecision(pending, approved, origin) {
     const key = pending.key;
     const sessionID = pending.chatSessionID;
@@ -1265,11 +1175,11 @@ class AcpBridge {
         console.log(
           `[ACPControl] permission_committed runtime=${this.descriptor.id} session=${sessionID} `
           + `runtime_session=${pending.runtimeSessionID} request=${pending.entry.requestID} trace=${pending.entry.traceID} `
-          + `tool=${pending.toolUseID} option=${runtimeOptionID} origin=${origin}`
+          + `app_tool=${pending.toolUseID} runtime_tool=${pending.runtimeToolUseID} option=${runtimeOptionID} origin=${origin}`
         );
         await this._sendToolUpdate(pending.entry, {
           sessionUpdate: 'tool_call_update',
-          toolCallId: pending.toolUseID,
+          toolCallId: pending.runtimeToolUseID,
           status: approved ? 'in_progress' : 'failed',
           rawOutput: approved ? '' : 'Rejected once by user.',
         }, false).catch(() => {});
@@ -1289,12 +1199,14 @@ class AcpBridge {
         const controller = this._controllers.get(sessionID);
         this._controllers.delete(sessionID);
         await controller?.close(pending.entry.controlError).catch(() => {});
-        return controlRejected(
+        const result = controlRejected(
           'CONTROL_DELIVERY_FAILED',
           pending.entry.controlError.message,
           true,
           { runtime_option_id: runtimeOptionID }
         );
+        this._rememberTerminalToolApproval(pending, result);
+        return result;
       }
     })();
     return pending.deliveryPromise;
@@ -1333,7 +1245,9 @@ class AcpBridge {
       .filter(pending => pending.chatSessionID === normalizedSessionID).length;
     this._settlePendingPermissions(
       normalizedSessionID,
-      { outcome: { outcome: 'cancelled' } }
+      { outcome: { outcome: 'cancelled' } },
+      false,
+      controlRejected('CONTROL_REQUEST_CANCELLED', '该工具审批请求已取消。', false)
     );
 
     const controller = this._controllers.get(normalizedSessionID);
@@ -1363,10 +1277,13 @@ class AcpBridge {
   async _sendToolUpdate(entry, update, requiresApproval, payloadOverrides = {}) {
     const sessionTools = this._toolCallsBySession.get(entry.sessionID) || new Map();
     this._toolCallsBySession.set(entry.sessionID, sessionTools);
-    const toolUseID = String(update?.toolCallId || '');
-    const mapped = acpToolPayload(update, sessionTools.get(toolUseID), requiresApproval);
+    const runtimeToolUseID = String(update?.toolCallId || '');
+    if (!runtimeToolUseID) return;
+    const toolUseID = entry.toolIDs.appIDFor({ runtimeToolID: runtimeToolUseID });
+    const projectedUpdate = { ...plainObject(update), toolCallId: toolUseID };
+    const mapped = acpToolPayload(projectedUpdate, sessionTools.get(runtimeToolUseID), requiresApproval);
     if (!mapped) return;
-    sessionTools.set(toolUseID, mapped.merged);
+    sessionTools.set(runtimeToolUseID, mapped.merged);
     entry.lastTool = {
       toolUseID,
       kind: mapped.merged.kind,
@@ -1422,6 +1339,7 @@ class AcpBridge {
       update: entry.lastAcpUpdateType,
       status: entry.lastTool.status,
       tool: toolUseID,
+      runtime_tool: runtimeToolUseID,
       tool_kind: entry.lastTool.kind,
       title: sanitizeDiagnosticSummary(entry.lastTool.title, 120),
       visible_event: mapped.eventType === 'status' ? 'agent_status' : 'agent_tool',
@@ -1443,7 +1361,7 @@ class AcpBridge {
     delivery.throttled = 0;
   }
 
-  async _sendPermissionCard(entry, toolCall, expiresAt) {
+  async _sendPermissionCard(entry, toolCall) {
     const retryDelays = this._permissionCardRetryDelaysMs;
     let attempt = 0;
     while (true) {
@@ -1451,7 +1369,6 @@ class AcpBridge {
       try {
         const result = await this._sendToolUpdate(entry, toolCall, true, {
           state: 'pending',
-          expires_at: expiresAt,
         });
         if (attempt > 1) {
           this._logTurn(entry, 'permission_card_send_recovered', {
@@ -1465,9 +1382,7 @@ class AcpBridge {
         const diagnostic = imSendErrorDiagnostic(error);
         const retryable = isRetryableIMFrequencyError(error);
         const retryDelayMs = retryDelays[attempt - 1];
-        const withinDeadline = Number.isFinite(retryDelayMs)
-          && Date.now() + retryDelayMs < expiresAt;
-        const willRetry = retryable && withinDeadline;
+        const willRetry = retryable && Number.isFinite(retryDelayMs);
         this._logTurn(entry, 'permission_card_send_failed', {
           update: 'session/request_permission',
           tool: String(toolCall?.toolCallId || ''),
@@ -1500,9 +1415,14 @@ class AcpBridge {
       pending.resolveRuntime({ outcome: { outcome: 'cancelled' } });
       await withControlCommitTimeout(committed, timeoutMs);
       this._pendingPermissionRequests.delete(pending.key);
+      this._rememberTerminalToolApproval(pending, controlRejected(
+        'CONTROL_REQUEST_CANCELLED',
+        '该工具审批请求已取消。',
+        false
+      ));
       await this._sendToolUpdate(pending.entry, {
         sessionUpdate: 'tool_call_update',
-        toolCallId: pending.toolUseID,
+        toolCallId: pending.runtimeToolUseID,
         status: 'failed',
         rawOutput: 'Cancelled by user.',
       }, false).catch(() => {});
@@ -1510,7 +1430,16 @@ class AcpBridge {
     return pendingItems.length;
   }
 
-  _settlePendingPermissions(sessionID, outcome, all = false) {
+  _settlePendingPermissions(
+    sessionID,
+    outcome,
+    all = false,
+    terminalResult = controlRejected(
+      'CONTROL_REQUEST_ENDED',
+      '该工具审批请求已经结束。',
+      false
+    )
+  ) {
     for (const pending of [...this._pendingPermissionRequests.values()]) {
       if (!all && pending.chatSessionID !== sessionID) continue;
       this._pendingPermissionRequests.delete(pending.key);
@@ -1520,6 +1449,7 @@ class AcpBridge {
         pending.decisionStarted = true;
         pending.resolveRuntime(outcome);
       }
+      this._rememberTerminalToolApproval(pending, terminalResult);
     }
   }
 

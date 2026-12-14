@@ -25,6 +25,7 @@ const AGENT_CAPABILITIES = [
   'skill_probe',
   'tool_approval_ack',
   'question_answer_ack',
+  'question_lifecycle_v1',
 ];
 
 function capabilityMap(extra = {}, options = {}) {

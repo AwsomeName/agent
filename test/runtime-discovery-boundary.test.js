@@ -96,7 +96,7 @@ describe('production Utility Worker discovery payload', () => {
     const path = require('path');
     const { UtilityWorkerSupervisor } = require('../src/utility-worker-supervisor');
     const supervisor = new UtilityWorkerSupervisor({
-      workerPath: path.join(__dirname, '..', '..', 'agent', 'src', 'utility-worker.js'),
+      workerPath: path.join(__dirname, '..', 'src', 'utility-worker.js'),
       logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn() },
     });
     try {

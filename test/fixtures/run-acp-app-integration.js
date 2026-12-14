@@ -133,14 +133,19 @@ async function main() {
     await waitFor(() => im.messages.some(message => (
       message.ccType === 'agent_tool'
       && message.payload.request_id === 'permission-acp'
-      && message.payload.tool_use_id === 'fake-shared-tool-id'
       && message.payload.requires_approval === true
     )));
+    const permissionCard = im.messages.find(message => (
+      message.ccType === 'agent_tool'
+      && message.payload.request_id === 'permission-acp'
+      && message.payload.requires_approval === true
+    ));
+    const appToolUseID = permissionCard.payload.tool_use_id;
     await router.handle('ipad-client', {
       cc_type: 'tool_approval_response',
       request_id: 'approve-acp',
       session_id: 'session-acp',
-      tool_use_id: 'fake-shared-tool-id',
+      tool_use_id: appToolUseID,
       approved: true,
       explicit_user_decision: true,
     }, { traceID: 'trace-approve-acp' });
@@ -148,7 +153,7 @@ async function main() {
       cc_type: 'tool_approval_response',
       request_id: 'approve-acp-duplicate',
       session_id: 'session-acp',
-      tool_use_id: 'fake-shared-tool-id',
+      tool_use_id: appToolUseID,
       approved: true,
       explicit_user_decision: true,
     }, { traceID: 'trace-approve-acp-duplicate' });
@@ -156,7 +161,7 @@ async function main() {
       cc_type: 'tool_approval_response',
       request_id: 'approve-acp-opposite',
       session_id: 'session-acp',
-      tool_use_id: 'fake-shared-tool-id',
+      tool_use_id: appToolUseID,
       approved: false,
       explicit_user_decision: true,
     }, { traceID: 'trace-approve-acp-opposite' });
@@ -176,7 +181,7 @@ async function main() {
     const permissionTools = im.messages.filter(message => (
       message.ccType === 'agent_tool'
       && message.payload.request_id === 'permission-acp'
-      && message.payload.tool_use_id === 'fake-shared-tool-id'
+      && message.payload.tool_use_id === appToolUseID
     ));
     const permissionEndings = im.messages.filter(message => (
       message.ccType === 'stream_end' && message.payload.request_id === 'permission-acp'

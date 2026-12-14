@@ -2,9 +2,10 @@
 
 Remote coding agent that bridges local AI coding runtimes with the CCLink mobile app via instant messaging. Claude Code is the default production runtime; Codex is optional when preflight succeeds.
 
-The Agent source is available under the MIT License. Each npm release should
-match a Git tag with the same version so users can inspect the exact code they
-install.
+The Agent is available under the MIT License. The default branch contains
+development code and can be ahead of the published npm package. Compare
+`chatcc --version` with `npm view chatcc-agent version` to check your install.
+See [Contributing](CONTRIBUTING.md) for isolated tests from a source checkout.
 
 ## Prerequisites
 
@@ -24,6 +25,14 @@ path is Claude Agent SDK when available. The CLI stream-json bridge is retained
 only for GLM compatibility, diagnostics, fixture replay, and emergency fallback;
 when it is used, prompts must be sent through stdin with
 `--input-format stream-json`.
+
+Runtime tool permission and sandbox enforcement belong to each concrete
+Runtime. The shipped iOS App remains compatible: it keeps the existing
+permission preferences and Boolean allow-once/reject-once response. Agent may
+map a preference to an explicitly supported Runtime-native mode, but must not
+parse a command or decide an individual Runtime tool call. See
+[permission profiles](src/runtime-permission-profile.js) and the
+[ACP integration test](test/acp-app-integration.test.js).
 
 ## Install
 
@@ -93,7 +102,7 @@ chatcc start
 `chatcc pair` prompts for a **Setup Code**. Get it from the CCLink app:
 
 1. Open CCLink app → Servers → "Add Server"
-2. Copy the Setup Code (format: `CC-XXXXXXXXXXXXXXXX`)
+2. Copy the complete Setup Code (format: `CC-XXXXXXXXXXXXXXXX@tcb_env`)
 3. Paste it into the terminal
 
 After validation, credentials are saved locally. `chatcc start` only starts the Agent process.
@@ -155,11 +164,11 @@ not report `cancelled` or discard the controller until direct child-process exit
 confirmed; an unconfirmed exit remains retryable. Android App/IM/Kimi end-to-end
 acceptance is tracked separately from this Agent repository guarantee.
 
-Each ACP runtime keeps its own default permission behavior. Only when it sends
-`session/request_permission` does the App apply its current global policy; the
-Agent maps that decision to the exact `allow_once` or `reject_once` option and
-never upgrades it to `allow_always`. A runtime action that proceeds without a
-permission request is not an App approval. ACP images and compact remain disabled
+Each ACP runtime owns its permission behavior. For
+`session/request_permission`, the Agent maps the App's Boolean decision to
+the runtime's original `allow_once` or `reject_once` option ID. Missing or
+ambiguous one-time options cancel the request. A runtime action that proceeds without a permission request
+is not an App approval. ACP images and compact remain disabled
 unless separately advertised and verified. Restart recovery is attempted only
 when the live ACP V1 handshake advertises `loadSession`; unsupported or failed
 recovery returns an explicit error and never creates a new context or replays a
@@ -281,6 +290,28 @@ If `codex_cli_sandbox` fails with a Linux sandbox or `bwrap` error but
 `codex_cli_direct` succeeds, create the App session with `Codex CLI - Direct`
 only for that trusted host/project. Do not treat Direct mode as a security
 sandbox.
+
+## Remote model usage (development branch)
+
+Agent collects observable Claude CLI/SDK model usage and Codex turn summaries for
+Studio's model-usage settings. Coverage is explicitly partial: hidden retries,
+unreported subagent calls and unverified final output remain missing, never zero.
+There is no cost calculation or model-routing change.
+
+The durable ledger is `~/.chatcc/usage-v1/facts.jsonl` (override with
+`CHATCC_USAGE_DIR`). It contains usage metadata only. `CHATCC_USAGE_ENABLED=0`
+disables new collection after restart while retaining historical sync. Set this in
+the existing daemon/service environment; preserve the directory on reinstall/restore.
+
+Use `chatcc usage health`, `chatcc usage sync --limit 20`, or
+`chatcc usage backfill --file /retained/session.jsonl --cwd /original/project`.
+Backfill returns a bounded `next_offset`; historical output lacking a verified final
+stream value remains missing. No automatic retention cleanup is performed.
+
+Studio integration uses `usage_sync_request` / `usage_health_request` over paired IM,
+or `/cclink-studio/v1/usage/sync` and `/usage/health` with `usage:read` scope over HTTP.
+See [usage examples and sync tests](test/usage-integration.test.js).
+Agent tests alone are not proof of end-to-end Studio/GLM acceptance.
 
 ## License
 

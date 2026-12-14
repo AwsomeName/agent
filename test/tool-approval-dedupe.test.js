@@ -62,4 +62,34 @@ describe('RecentToolApprovalCache', () => {
       toolUseID: 'call-1',
     })).toEqual({ found: false, approved: null });
   });
+
+  test('stores a bounded terminal error independently of the late Boolean reply', () => {
+    let now = 1000;
+    const cache = new RecentToolApprovalCache({ now: () => now, ttlMs: 5000 });
+    const identity = {
+      from: 'user1',
+      sessionID: 'sess-1',
+      toolUseID: 'call-ended',
+    };
+    cache.markTerminal({
+      ...identity,
+      result: {
+        ok: false,
+        delivered: false,
+        code: 'CONTROL_REQUEST_ENDED',
+        message: 'ended',
+        retryable: false,
+      },
+    });
+
+    expect(cache.getDecision({ ...identity, approved: true })).toEqual({
+      found: true,
+      terminal: true,
+      approved: null,
+      result: expect.objectContaining({ code: 'CONTROL_REQUEST_ENDED' }),
+    });
+    expect(cache.has({ ...identity, approved: true })).toBe(false);
+    now += 6000;
+    expect(cache.getDecision(identity)).toEqual({ found: false, approved: null });
+  });
 });

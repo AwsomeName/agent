@@ -79,6 +79,8 @@ function requiredCapabilityForMessage(data = {}) {
       return 'file_markdown_open_v3';
     case 'file_markdown_save_v3_request':
       return 'file_markdown_save_v3';
+    case 'file_markdown_open_v4_request':
+      return 'file_markdown_open_v4';
     case 'file_write_request':
       return 'file_write';
     case 'file_create_request':

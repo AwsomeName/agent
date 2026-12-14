@@ -404,6 +404,79 @@ describe('AgentMessageRouter fake IM harness', () => {
     }));
   });
 
+  test('late approval returns the cached terminal error without calling Runtime', async () => {
+    const recentToolApprovals = new RecentToolApprovalCache();
+    const { im, sessions, bridge, router } = createRouterHarness({ recentToolApprovals });
+    sessions.set('sess-ended-approval', {
+      clientID: 'ipad-client',
+      workspacePath: workspace,
+      runtime: CLAUDE_CODE_RUNTIME_ID,
+    });
+    recentToolApprovals.markTerminal({
+      from: 'ipad-client',
+      sessionID: 'sess-ended-approval',
+      toolUseID: 'call-ended',
+      result: {
+        ok: false,
+        delivered: false,
+        code: 'CONTROL_REQUEST_CANCELLED',
+        message: '该工具审批请求已取消。',
+        retryable: false,
+      },
+    });
+
+    await router.handle('ipad-client', {
+      cc_type: 'tool_approval_response',
+      session_id: 'sess-ended-approval',
+      request_id: 'approval-after-stop',
+      tool_use_id: 'call-ended',
+      approved: true,
+    });
+
+    expect(bridge.resolveToolApproval).not.toHaveBeenCalled();
+    expect(im.messages).toContainEqual(expect.objectContaining({
+      ccType: 'error',
+      payload: expect.objectContaining({
+        request_id: 'approval-after-stop',
+        code: 'CONTROL_REQUEST_CANCELLED',
+        retryable: false,
+      }),
+    }));
+  });
+
+  test.each([
+    ['missing', undefined],
+    ['string', 'true'],
+    ['number', 1],
+    ['null', null],
+  ])('rejects %s approved value as a protocol error', async (_label, approved) => {
+    const { im, sessions, bridge, router } = createRouterHarness();
+    sessions.set('sess-invalid-approval', {
+      clientID: 'ipad-client',
+      workspacePath: workspace,
+      runtime: CLAUDE_CODE_RUNTIME_ID,
+    });
+    const payload = {
+      cc_type: 'tool_approval_response',
+      session_id: 'sess-invalid-approval',
+      request_id: `approval-invalid-${_label}`,
+      tool_use_id: '00000000-0000-4000-8000-000000000104',
+    };
+    if (_label !== 'missing') payload.approved = approved;
+
+    await router.handle('ipad-client', payload);
+
+    expect(bridge.resolveToolApproval).not.toHaveBeenCalled();
+    expect(im.messages).toContainEqual(expect.objectContaining({
+      ccType: 'error',
+      payload: expect.objectContaining({
+        request_id: `approval-invalid-${_label}`,
+        code: 'CONTROL_DECISION_REQUIRED',
+        retryable: false,
+      }),
+    }));
+  });
+
   test('failed approval delivery is not cached as success and can be retried', async () => {
     const recentToolApprovals = new RecentToolApprovalCache();
     const { im, sessions, bridge, router } = createRouterHarness({ recentToolApprovals });
@@ -624,6 +697,116 @@ describe('AgentMessageRouter fake IM harness', () => {
         status: 'accepted',
       }),
     })]);
+  });
+
+  test('expired question answer starts one same-session fallback turn and offline retries stay idempotent', async () => {
+    const { im, sessions, bridge, router } = createRouterHarness();
+    sessions.set('sess-question-expired', {
+      clientID: 'ipad-client',
+      workspacePath: workspace,
+      runtime: CLAUDE_CODE_RUNTIME_ID,
+    });
+    const expired = {
+      ok: false,
+      delivered: false,
+      code: 'QUESTION_ANSWER_EXPIRED',
+      fallback_action: 'start_new_turn',
+      expired_question: {
+        source_request_id: 'original-turn-1',
+        questions: [{ question: 'Continue?' }],
+        permissions: { default_mode: 'confirm_every' },
+      },
+    };
+    bridge.resolveQuestionAnswer.mockReturnValue(expired);
+    const originalSend = im.sendCustomMessage.getMockImplementation();
+    let ackAttempts = 0;
+    im.sendCustomMessage.mockImplementation(async (to, ccType, payload) => {
+      if (ccType === 'question_answer_ack' && ++ackAttempts === 1) {
+        throw new Error('offline before acknowledgement');
+      }
+      return originalSend(to, ccType, payload);
+    });
+    const payload = {
+      cc_type: 'question_answer',
+      session_id: 'sess-question-expired',
+      request_id: 'late-answer-1',
+      trace_id: 'trace-late-answer-1',
+      tool_use_id: 'ask-expired-1',
+      answers: { 'Continue?': 'Yes' },
+    };
+
+    await router.handle('ipad-client', payload);
+    await router.handle('ipad-client', payload);
+    await router.handle('ipad-client', { ...payload, request_id: 'late-answer-retry-new-id' });
+
+    expect(bridge.handleUserText).toHaveBeenCalledTimes(1);
+    expect(bridge.handleUserText).toHaveBeenCalledWith(
+      'ipad-client',
+      expect.stringContaining('Continue?\n  答案：Yes'),
+      'sess-question-expired',
+      expect.objectContaining({
+        requestId: 'question-fallback-late-answer-1',
+        permissions: expect.objectContaining({ defaultMode: 'confirm_every' }),
+      })
+    );
+    expect(im.messages).toContainEqual(expect.objectContaining({
+      ccType: 'question_status',
+      payload: expect.objectContaining({
+        tool_use_id: 'ask-expired-1',
+        status: 'resolved',
+        resolution: 'new_turn',
+        new_turn_request_id: 'question-fallback-late-answer-1',
+      }),
+    }));
+    expect(im.messages.filter(message => message.ccType === 'question_answer_ack')).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          payload: expect.objectContaining({
+            status: 'accepted_as_new_turn',
+            resolution: 'new_turn',
+            new_turn_request_id: 'question-fallback-late-answer-1',
+          }),
+        }),
+      ])
+    );
+  });
+
+  test('expired question fallback rejects a conflicting duplicate answer', async () => {
+    const { im, sessions, bridge, router } = createRouterHarness();
+    sessions.set('sess-question-expired-conflict', {
+      clientID: 'ipad-client', workspacePath: workspace, runtime: CLAUDE_CODE_RUNTIME_ID,
+    });
+    bridge.resolveQuestionAnswer.mockReturnValue({
+      ok: false,
+      code: 'QUESTION_ANSWER_EXPIRED',
+      fallback_action: 'start_new_turn',
+      expired_question: {
+        source_request_id: 'original-turn-conflict',
+        questions: [{ question: 'Continue' }],
+      },
+    });
+    const base = {
+      cc_type: 'question_answer',
+      session_id: 'sess-question-expired-conflict',
+      tool_use_id: 'ask-expired-conflict',
+    };
+
+    await router.handle('ipad-client', {
+      ...base, request_id: 'late-conflict-1', answers: { Continue: 'Yes' },
+    });
+    await router.handle('ipad-client', {
+      ...base, request_id: 'late-conflict-2', answers: { Continue: 'No' },
+    });
+
+    expect(bridge.handleUserText).toHaveBeenCalledTimes(1);
+    expect(im.messages).toContainEqual(expect.objectContaining({
+      ccType: 'error',
+      payload: expect.objectContaining({
+        request_id: 'late-conflict-2',
+        code: 'QUESTION_ANSWER_IDEMPOTENCY_CONFLICT',
+        retryable: false,
+      }),
+    }));
   });
 
   test('question answer idempotency key is isolated by client session tool and answer payload', async () => {
@@ -1246,10 +1429,46 @@ describe('AgentMessageRouter fake IM harness', () => {
         }),
         runtime_probe: expect.objectContaining({
           version: 1,
-          runtimes: expect.any(Array),
+          count: 1,
         }),
+        capability_probe_complete: true,
       }),
     }));
+    const response = im.messages.find(message => (
+      message.ccType === 'capability_probe_response'
+      && message.payload.request_id === 'req-capability'
+    ));
+    expect(response.payload.runtime_probe).not.toHaveProperty('runtimes');
+  });
+
+  test('waits for capability response send failure and logs correlation fields', async () => {
+    const { im, router } = createRouterHarness();
+    const sendError = Object.assign(new Error('budget too small'), {
+      code: 'IM_CAPABILITY_PROBE_FAILURE_TOO_LARGE',
+      request_id: 'req-capability-failed',
+      trace_id: 'trace-capability-failed',
+      agent_version: '0.8.test',
+      protocol_version: 2,
+      minimum_bytes: 260,
+      max_bytes: 128,
+    });
+    im.sendCustomMessage.mockRejectedValueOnce(sendError);
+    const errorSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+
+    await expect(router.handle('android-client', {
+      cc_type: 'capability_probe_request',
+      request_id: 'req-capability-failed',
+      trace_id: 'trace-capability-failed',
+    })).resolves.toBe(true);
+
+    expect(errorSpy).toHaveBeenCalledWith(
+      expect.stringContaining(
+        'request_id=req-capability-failed trace_id=trace-capability-failed'
+      ),
+      expect.any(String)
+    );
+    expect(errorSpy.mock.calls[0][0]).toContain('minimum_bytes=260 max_bytes=128');
+    errorSpy.mockRestore();
   });
 
   test('capability probe waits for the bounded PTY probe and returns its live result', async () => {

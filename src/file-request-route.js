@@ -20,7 +20,14 @@ function resolveFileConstraintForStore(data = {}, sessionStore) {
   return { workspacePath: session.workspacePath };
 }
 
-async function handleFileRequest({ imClient, fileService, sessions, from, data = {} }) {
+async function handleFileRequest({
+  imClient,
+  fileService,
+  markdownFileService,
+  sessions,
+  from,
+  data = {},
+}) {
   if (data.cc_type === 'permission_response') {
     fileService.handlePermissionResponse(data, from);
     return true;
@@ -28,6 +35,19 @@ async function handleFileRequest({ imClient, fileService, sessions, from, data =
 
   const route = FILE_REQUESTS.get(data.cc_type);
   if (!route) return false;
+  if (data.cc_type === 'file_download_request' && data.download_v === 2) {
+    if (!markdownFileService) {
+      await imClient.sendCustomMessage(from, 'file_download_response', {
+        request_id: data.request_id,
+        status: 'error',
+        download_v: 2,
+        code: 'FILE_MUTATION_UNAVAILABLE',
+        message: 'Bound Markdown download is unavailable',
+      }).catch(() => {});
+      return true;
+    }
+    return markdownFileService.handleBoundDownload(from, data);
+  }
   const [responseType, method] = route;
   if (fileSessionDeniedForStore(from, data, sessions)) {
     await imClient.sendCustomMessage(from, responseType, {

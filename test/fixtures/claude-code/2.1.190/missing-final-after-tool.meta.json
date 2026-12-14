@@ -1,0 +1,7 @@
+{
+  "claude_code_version": "2.1.190",
+  "adapter_profile": "claude-code-2.1.x",
+  "scenario": "Tool completes but Claude Code emits empty result with no post-tool text",
+  "expected_events": ["claude_session", "assistant_text", "tool_started", "tool_completed", "final_answer"],
+  "expected_final_state": "missing_final_diagnostic"
+}

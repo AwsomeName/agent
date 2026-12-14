@@ -501,7 +501,10 @@ async function refreshSkillInventory() {
 async function main() {
   if (isDaemon) publishDaemonProtocol(CHATCC_DIR);
   eventLoopMonitor = new EventLoopMonitor({
-    activeSummary: () => requestLifecycle.activeSummary(),
+    activeSummary: () => [
+      ...requestLifecycle.activeSummary(),
+      ...(bridge?.activeSummary?.() || []),
+    ],
   }).start();
   utilityWorkerSupervisor = new UtilityWorkerSupervisor();
   const defaultRuntimeID = process.env.CHATCC_RUNTIME || CLAUDE_CODE_RUNTIME_ID;
@@ -702,6 +705,7 @@ async function main() {
     agentID: imClient.userID || config.agentUserID,
     pairedClientIDs,
     executor: fileMutationService.executor,
+    chunkedSaveAvailable: fileMutationService.capability().file_mutation_chunked === true,
     homeDir: os.homedir(),
   });
 
@@ -825,10 +829,12 @@ async function main() {
   });
 
   bridge = new RuntimeBridge(imClient, {
+    usageStore: require('./usage-store').getUsageStore(),
     runtime,
     runtimeRegistry,
     maxConcurrency: parseInt(process.env.CHATCC_MAX_CONCURRENT) || 5,
     queueTimeout: parseInt(process.env.CHATCC_QUEUE_TIMEOUT) || 300000,
+    onToolApprovalTerminal: receipt => recentToolApprovals.markTerminal(receipt),
   });
   const messageGuard = createMessageGuard({
     maxRequestAgeMs: Number(process.env.CHATCC_MAX_REQUEST_AGE_MS) || undefined,
@@ -1007,6 +1013,9 @@ async function main() {
           ...mutationCapabilityMap,
           file_markdown_open_v3: markdownCapabilities.file_markdown_open_v3,
           file_markdown_save_v3: markdownCapabilities.file_markdown_save_v3,
+          file_markdown_open_v4: markdownCapabilities.file_markdown_open_v4,
+          file_markdown_download_v2: markdownCapabilities.file_markdown_download_v2,
+          file_markdown_save_chunked_v1: markdownCapabilities.file_markdown_save_chunked_v1,
         })
         : {
           ...supportedCapabilities,
@@ -1014,6 +1023,9 @@ async function main() {
           ...mutationCapabilityMap,
           file_markdown_open_v3: markdownCapabilities.file_markdown_open_v3,
           file_markdown_save_v3: markdownCapabilities.file_markdown_save_v3,
+          file_markdown_open_v4: markdownCapabilities.file_markdown_open_v4,
+          file_markdown_download_v2: markdownCapabilities.file_markdown_download_v2,
+          file_markdown_save_chunked_v1: markdownCapabilities.file_markdown_save_chunked_v1,
         }
     );
     if (featureError

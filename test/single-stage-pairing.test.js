@@ -32,7 +32,7 @@ describe('single-stage Setup Code pairing', () => {
       data: {
         agent_im_user_id: 'agent_single_stage',
         agent_im_user_sig: 'sig-single-stage',
-        sdk_app_id: 1600142242,
+        sdk_app_id: 1234567890,
         paired_client_id: 'client_single_stage',
         paired_client_info: {
           client_id: 'client_single_stage',
@@ -66,6 +66,7 @@ describe('single-stage Setup Code pairing', () => {
         blockSize: 2,
       }),
     }, {
+      provisionOptions: { credentialsFile, seqFilePath },
       legacyProvisionOptions: { pendingFile, stagingDir },
       e2eeKeysFile: path.join(tmp, 'e2ee-keys.json'),
     });
@@ -114,7 +115,7 @@ describe('single-stage Setup Code pairing', () => {
         credentialsFile,
         seqFilePath,
       }),
-    })).rejects.toMatchObject({ code: 'CODE_EXPIRED' });
+    }, { provisionOptions: { credentialsFile, seqFilePath } })).rejects.toMatchObject({ code: 'CODE_EXPIRED' });
 
     expect(fs.existsSync(credentialsFile)).toBe(false);
     expect(fs.existsSync(seqFilePath)).toBe(false);
@@ -132,13 +133,11 @@ describe('single-stage Setup Code pairing', () => {
       callCloudFunction: jest.fn().mockResolvedValue(cloudSuccess()),
       addPairedClient,
       provisionCredentials: jest.fn(() => { throw storageError; }),
-    })).rejects.toMatchObject({
+    }, { provisionOptions: { credentialsFile, seqFilePath } })).rejects.toMatchObject({
       code: 'PAIR_LOCAL_COMMIT_FAILED',
       cloudCommitted: true,
       cause: storageError,
-      message: expect.stringContaining(
-        'Delete the server that appeared in the App, then run "chatcc reset --yes"'
-      ),
+      message: expect.stringContaining('Local error code: EIO'),
     });
 
     expect(addPairedClient).not.toHaveBeenCalled();
@@ -166,7 +165,7 @@ describe('single-stage Setup Code pairing', () => {
         seqFilePath,
       }),
       stageE2EEPairing: (clientID, setupCode) => store.stagePairing(clientID, setupCode),
-    })).resolves.toMatchObject({
+    }, { provisionOptions: { credentialsFile, seqFilePath } })).resolves.toMatchObject({
       mode: 'setup',
       pairedClientID: 'client_single_stage',
     });
@@ -189,22 +188,52 @@ describe('single-stage Setup Code pairing', () => {
     const replacement = cloudSuccess();
     replacement.data.agent_im_user_id = 'agent_replacement_forbidden';
 
+    const callCloudFunction = jest.fn().mockResolvedValue(replacement);
     await expect(pairWithSetupCode({
       setupCode: 'CC-REPLACE01',
       tcbEnv: 'test-env',
       agentHostname: 'fresh-host',
     }, {
-      callCloudFunction: jest.fn().mockResolvedValue(replacement),
+      callCloudFunction,
       addPairedClient: jest.fn(),
       provisionCredentials: (data, options) => provisionCredentials(data, {
         ...options,
         credentialsFile,
         seqFilePath,
       }),
-    })).rejects.toMatchObject({ code: 'AGENT_IDENTITY_REPAIR_REQUIRED' });
+    }, { provisionOptions: { credentialsFile, seqFilePath } }))
+      .rejects.toMatchObject({ code: 'AGENT_IDENTITY_REPAIR_REQUIRED' });
+
+    expect(callCloudFunction).not.toHaveBeenCalled();
 
     expect(JSON.parse(fs.readFileSync(credentialsFile, 'utf8')).agent_im_user_id)
       .toBe('agent_single_stage');
+  });
+
+  test.each([
+    ['expired credentials without sequence state', 'credentials.json', JSON.stringify({
+      agent_im_user_id: 'agent_old_laptop',
+      expires_at: '2000-01-01T00:00:00.000Z',
+    }), 'AGENT_IDENTITY_REPAIR_REQUIRED'],
+    ['unreadable credentials', 'credentials.json', '{broken', 'AGENT_IDENTITY_STATE_CORRUPT'],
+    ['orphaned client cache', 'paired-clients.json', '{"clients":[]}', 'AGENT_IDENTITY_STATE_CORRUPT'],
+  ])('%s is rejected before consuming a Setup Code', async (_label, name, content, code) => {
+    const stateFile = path.join(tmp, name);
+    fs.writeFileSync(stateFile, content);
+    const callCloudFunction = jest.fn().mockResolvedValue(cloudSuccess());
+    const addPairedClient = jest.fn();
+
+    await expect(pairWithSetupCode({
+      setupCode: 'CC-PREFLIGHT01',
+      tcbEnv: 'test-env',
+    }, { callCloudFunction, addPairedClient }, {
+      provisionOptions: { credentialsFile, seqFilePath },
+    })).rejects.toMatchObject({ code });
+
+    expect(callCloudFunction).not.toHaveBeenCalled();
+    expect(addPairedClient).not.toHaveBeenCalled();
+    expect(fs.readFileSync(stateFile, 'utf8')).toBe(content);
+    expect(fs.existsSync(seqFilePath)).toBe(false);
   });
 
 });

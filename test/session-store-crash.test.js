@@ -4,7 +4,7 @@ const path = require('path');
 const { spawn } = require('child_process');
 const { SessionStore } = require('../src/session-store');
 
-const fixture = path.join(__dirname, '..', 'fixtures', 'session-store-crash-fixture.js');
+const fixture = path.join(__dirname, 'fixtures', 'session-store-crash-fixture.js');
 
 function waitForStage(child, expected, timeoutMs = 5000) {
   return new Promise((resolve, reject) => {

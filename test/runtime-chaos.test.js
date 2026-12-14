@@ -226,11 +226,13 @@ describe('Agent runtime chaos harness', () => {
     expect(messages.filter(message => message.ccType === 'stream_start')).toHaveLength(1);
     expect(messages.filter(message => message.ccType === 'stream_end')).toHaveLength(1);
     expect(messages.some(message => message.payload?.code === 'RUNTIME_SESSION_RESUME_FAILED_RETRYING')).toBe(false);
+    const toolMessage = messages.find(message => message.ccType === 'agent_tool');
+    expect(toolMessage.payload.tool_use_id).toMatch(/^[0-9a-f-]{36}$/i);
     expect(messages).toContainEqual(expect.objectContaining({
       ccType: 'agent_tool',
       payload: expect.objectContaining({
         request_id: 'req-tool-after-resume',
-        tool_use_id: 'tool-after-resume',
+        tool_use_id: toolMessage.payload.tool_use_id,
         state: 'executing',
       }),
     }));
@@ -240,7 +242,7 @@ describe('Agent runtime chaos harness', () => {
       code: 'CLAUDE_SDK_ERROR',
       final_state: 'final_error',
       last_tool_name: 'Bash',
-      last_tool_use_id: 'tool-after-resume',
+      last_tool_use_id: toolMessage.payload.tool_use_id,
     }));
   });
 

@@ -143,16 +143,16 @@ describe('downloadImage', () => {
     resolveAndCheckTarget.mockResolvedValue({ address: '38.65.217.224', viaTrustedFakeIP: true });
     mockHttps.setHandler((options) => {
       expect(options).toMatchObject({
-        hostname: '1600142242-cn.rich.my-imcloud.com',
-        servername: '1600142242-cn.rich.my-imcloud.com',
+        hostname: 'fixture-cn.rich.my-imcloud.com',
+        servername: 'fixture-cn.rich.my-imcloud.com',
         rejectUnauthorized: true,
       });
-      expect(options.headers.Host).toBe('1600142242-cn.rich.my-imcloud.com');
+      expect(options.headers.Host).toBe('fixture-cn.rich.my-imcloud.com');
       return createImageResponse();
     });
 
     const result = await downloadImage(
-      'https://1600142242-cn.rich.my-imcloud.com/test.png',
+      'https://fixture-cn.rich.my-imcloud.com/test.png',
       new Set()
     );
     expect(result).toMatch(/\.png$/);

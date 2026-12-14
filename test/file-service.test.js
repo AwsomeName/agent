@@ -8,6 +8,7 @@ const {
   isSensitiveHomePath,
   isSensitivePath,
 } = require('../src/file-service');
+const logUploader = require('../src/log-uploader');
 const { workspaceID } = require('../src/workspace-discovery');
 
 const testRoot = path.join(os.homedir(), '.chatcc-test-fs-' + Date.now());
@@ -87,9 +88,20 @@ describe('FileService - handleTreeRequest', () => {
   test('returns error for non-existent path', async () => {
     const im = createMockIM();
     const svc = createFileService(im);
-    await svc.handleTreeRequest('user1', { request_id: 'r3', path: path.join(os.homedir(), 'nonexistent_chatcc_test_dir') });
+    const log = jest.spyOn(logUploader, 'collect').mockImplementation(() => {});
+    const missingPath = path.join(os.homedir(), 'nonexistent_chatcc_test_dir');
+
+    await svc.handleTreeRequest('user1', { request_id: 'r3', path: missingPath });
+
     const reply = im.messages[0];
     expect(reply.payload.error).toBeDefined();
+    expect(log).toHaveBeenCalledWith('WARN', 'file tree access denied', expect.objectContaining({
+      request_id: 'r3',
+      path: missingPath,
+      denial_reason: 'realpath_failed',
+      fs_error_code: 'ENOENT',
+    }));
+    log.mockRestore();
   });
 
   test('returns error when path is a file', async () => {
@@ -133,9 +145,21 @@ describe('FileService - handleTreeRequest', () => {
   test('returns error for denied path', async () => {
     const im = createMockIM();
     const svc = createFileService(im);
+    const log = jest.spyOn(logUploader, 'collect').mockImplementation(() => {});
+
     await svc.handleTreeRequest('user1', { request_id: 'r6', path: '/etc' });
+
     const reply = im.messages[0];
     expect(reply.payload.error).toBe('Access denied');
+    const canonicalEtc = fs.realpathSync('/etc');
+    expect(log).toHaveBeenCalledWith('WARN', 'file tree access denied', expect.objectContaining({
+      request_id: 'r6',
+      path: '/etc',
+      denial_reason: 'blocked_root',
+      canonical_path: canonicalEtc,
+      blocked_root: canonicalEtc,
+    }));
+    log.mockRestore();
   });
 
   test('slow directory I/O yields the event loop before replying', async () => {

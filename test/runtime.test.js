@@ -217,6 +217,24 @@ describe('Agent runtimes', () => {
     );
   });
 
+  test('runtime bridge exposes bounded background turn summaries for event-loop diagnostics', () => {
+    const runtime = {
+      id: 'mock',
+      createBridge: () => ({
+        getQueueStatus: () => ({ activeCount: 2, queuedCount: 0 }),
+        activeSummary: jest.fn(limit => [
+          { kind: 'runtime_turn', runtime: 'mock', msg_id: 'msg-1' },
+          { kind: 'runtime_turn', runtime: 'mock', msg_id: 'msg-2' },
+        ].slice(0, limit)),
+      }),
+    };
+    const bridge = new RuntimeBridge({}, { runtime });
+
+    expect(bridge.activeSummary(1)).toEqual([
+      expect.objectContaining({ kind: 'runtime_turn', msg_id: 'msg-1' }),
+    ]);
+  });
+
   test('runtime bridge closes one idle session through its concrete cached bridge', async () => {
     const closeSession = jest.fn(async () => true);
     const runtime = {
@@ -393,10 +411,10 @@ describe('Agent runtimes', () => {
     const configDir = path.join(home, '.codex');
     fs.mkdirSync(configDir, { recursive: true });
     fs.writeFileSync(path.join(configDir, 'config.toml'), [
-      'model = "gpt-5.6-luna"',
-      'model_provider = "brioi"',
+      'model = "fixture-model"',
+      'model_provider = "fixture_provider"',
       'sandbox_mode = "danger-full-access"',
-      '[model_providers.brioi]',
+      '[model_providers.fixture_provider]',
       'base_url = "https://token.example.invalid/secret"',
       'env_key = "OPENAI_API_KEY"',
     ].join('\n'));
@@ -411,12 +429,12 @@ describe('Agent runtimes', () => {
 
     expect(settings).toEqual(expect.objectContaining({
       config_exists: true,
-      config_model: 'gpt-5.6-luna',
-      config_model_provider: 'brioi',
+      config_model: 'fixture-model',
+      config_model_provider: 'fixture_provider',
       config_sandbox: 'danger-full-access',
       model: 'env-model',
       model_source: 'CODEX_MODEL',
-      model_provider: 'brioi',
+      model_provider: 'fixture_provider',
       sandbox: 'read-only',
       provider_env_keys_present: expect.arrayContaining(['CODEX_MODEL', 'HTTPS_PROXY']),
       sensitive_env_keys_present: expect.arrayContaining(['OPENAI_API_KEY']),
@@ -820,9 +838,11 @@ describe('Agent runtimes', () => {
       'skill_inventory',
       'tool_approval_ack',
       'question_answer_ack',
+      'question_lifecycle_v1',
     ]));
     expect(meta.capabilities.tool_approval_ack).toBe(true);
     expect(meta.capabilities.question_answer_ack).toBe(true);
+    expect(meta.capabilities.question_lifecycle_v1).toBe(true);
     expect(meta.manifest).toEqual(expect.objectContaining({
       version: expect.any(String),
       protocol_version: 2,
@@ -831,6 +851,7 @@ describe('Agent runtimes', () => {
         file_download: true,
         tool_approval_ack: true,
         question_answer_ack: true,
+        question_lifecycle_v1: true,
       }),
     }));
     expect(meta.runtime_capabilities).toEqual(expect.objectContaining({
@@ -905,7 +926,7 @@ describe('Agent runtimes', () => {
     ]));
   });
 
-  test('capability probe reports file shell agent session capabilities and runtime probe', () => {
+  test('capability probe reports core capabilities and only a runtime probe summary', () => {
     const probe = collectCapabilityProbe({
       traceID: 'trace-runtime-capability',
       runtimeMeta: {
@@ -934,6 +955,7 @@ describe('Agent runtimes', () => {
       traceId: 'trace-runtime-capability',
       trace_id: 'trace-runtime-capability',
       runtime: 'claude_code',
+      capability_probe_complete: true,
     }));
     expect(probe.capabilities).toEqual(expect.objectContaining({
       file: expect.objectContaining({ tree: true, read: true, download: true }),
@@ -948,13 +970,10 @@ describe('Agent runtimes', () => {
     }));
     expect(probe.runtime_probe).toEqual(expect.objectContaining({
       version: 1,
-      runtimes: [
-        expect.objectContaining({
-          id: 'claude_code',
-          capabilities: expect.objectContaining({ streaming: true, capability_probe: true }),
-        }),
-      ],
+      refresh_state: 'direct',
+      stale: false,
     }));
+    expect(probe.runtime_probe).not.toHaveProperty('runtimes');
   });
 
   test('server meta applies native Windows limited capability policy', () => {

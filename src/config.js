@@ -252,6 +252,23 @@ function removeLegacyProvisionArtifacts(options = {}) {
 }
 
 async function pairWithSetupCode(input, dependencies = {}, options = {}) {
+  // validateSetupCode consumes the code and creates a fresh cloud identity.
+  // Expired credentials still own a local identity; reject before that commit.
+  const provisionOptions = options.provisionOptions || {};
+  const credentialsFile = provisionOptions.credentialsFile || CREDENTIALS_FILE;
+  const { credentialsExist } = localIdentityContext(
+    credentialsFile,
+    provisionOptions.fs || fs,
+    provisionOptions.activationEvidenceFiles
+  );
+  if (credentialsExist) {
+    const error = new Error(
+      'Existing Agent credentials were found. Run "chatcc pair" to add a client to this identity. '
+      + 'To replace it, delete the old server in the App, then run "chatcc reset --yes" and "chatcc pair".'
+    );
+    error.code = 'AGENT_IDENTITY_REPAIR_REQUIRED';
+    throw error;
+  }
   const call = dependencies.callCloudFunction || callCloudFunction;
   const commitCredentials = dependencies.provisionCredentials || provisionCredentials;
   const rememberClient = dependencies.addPairedClient || addPairedClient;
@@ -294,7 +311,8 @@ async function pairWithSetupCode(input, dependencies = {}, options = {}) {
     const error = new Error(
       'Cloud pairing succeeded, but the Agent could not save its local state. '
       + 'Delete the server that appeared in the App, then run "chatcc reset --yes" '
-      + 'and "chatcc pair" with a new Setup Code.'
+      + 'and "chatcc pair" with a new Setup Code. '
+      + `Local error code: ${cause?.code || 'UNKNOWN'}.`
     );
     error.code = cause?.code === 'AGENT_IDENTITY_REPAIR_REQUIRED'
       ? cause.code

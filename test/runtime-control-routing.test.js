@@ -232,6 +232,44 @@ describe('runtime control routing', () => {
     expect(secondBridge.handleUserText).toHaveBeenCalledTimes(1);
   });
 
+  test('late question answer reaches the historical Bridge after the original turn releases its active binding', async () => {
+    const historicalBridge = concreteBridge();
+    historicalBridge.handleUserText.mockResolvedValue(undefined);
+    historicalBridge.resolveQuestionAnswer.mockReturnValue({
+      ok: false,
+      delivered: false,
+      code: 'QUESTION_ANSWER_EXPIRED',
+      fallback_action: 'start_new_turn',
+    });
+    const runtimeA = runtime('runtime-a', historicalBridge);
+    const bridge = new RuntimeBridge({}, { runtime: runtimeA });
+
+    await bridge.handleUserText('client', 'before timeout', 'session-a', { runtime: runtimeA });
+    expect(bridge.getActiveTurn({
+      sessionID: 'session-a', runtimeID: 'runtime-a', from: 'client',
+    })).toBeNull();
+    const context = {
+      type: 'question_answer',
+      sessionID: 'session-a',
+      runtimeID: 'runtime-a',
+      from: 'client',
+      requestID: 'late-answer-1',
+      controlID: 'ask-expired-1',
+    };
+
+    expect(bridge.hasQuestionAnswerRoute(context)).toBe(true);
+    await expect(bridge.resolveQuestionAnswer(context, { Continue: 'Yes' })).resolves.toEqual(
+      expect.objectContaining({ code: 'QUESTION_ANSWER_EXPIRED' })
+    );
+    expect(historicalBridge.resolveQuestionAnswer).toHaveBeenCalledWith(
+      'ask-expired-1',
+      { Continue: 'Yes' },
+      'client',
+      'session-a',
+      { requestID: 'late-answer-1', traceID: '' }
+    );
+  });
+
   test('builds runtime authority from SessionStore and rejects missing or foreign sessions', () => {
     const session = {
       clientID: 'client',
@@ -268,19 +306,33 @@ describe('runtime control routing', () => {
     })).toEqual(expect.objectContaining({ ok: false, code: 'CONTROL_SESSION_OWNER_MISMATCH' }));
   });
 
-  test('Claude pending approvals with the same tool id remain isolated by session', async () => {
+  test('Claude Runtime permission requests with the same App tool id remain isolated by session', async () => {
     const bridge = new ClaudeBridge({ sendCustomMessage: jest.fn() });
     const keyA = bridge._controlKey('session-a', 'call-001');
     const keyB = bridge._controlKey('session-b', 'call-001');
-    bridge._pendingToolApprovals.set(keyA, {
+    const writesA = [];
+    const writesB = [];
+    bridge._activeProcesses.set('message-a', {
+      proc: { stdin: { writable: true, write: jest.fn(line => writesA.push(JSON.parse(line))) } },
+    });
+    bridge._activeProcesses.set('message-b', {
+      proc: { stdin: { writable: true, write: jest.fn(line => writesB.push(JSON.parse(line))) } },
+    });
+    bridge._pendingPermissionRequests.set(keyA, {
+      requestId: 'runtime-request-a',
       msgID: 'message-a',
       replyTo: 'client',
       sessionID: 'session-a',
+      toolUseID: 'call-001',
+      runtimeToolID: 'runtime-tool-a',
     });
-    bridge._pendingToolApprovals.set(keyB, {
+    bridge._pendingPermissionRequests.set(keyB, {
+      requestId: 'runtime-request-b',
       msgID: 'message-b',
       replyTo: 'client',
       sessionID: 'session-b',
+      toolUseID: 'call-001',
+      runtimeToolID: 'runtime-tool-b',
     });
 
     await expect(bridge.resolveToolApproval(
@@ -289,7 +341,9 @@ describe('runtime control routing', () => {
       'client',
       'session-a'
     )).resolves.toEqual(expect.objectContaining({ ok: true }));
-    expect(bridge._pendingToolApprovals.has(keyA)).toBe(false);
-    expect(bridge._pendingToolApprovals.has(keyB)).toBe(true);
+    expect(bridge._pendingPermissionRequests.has(keyA)).toBe(false);
+    expect(bridge._pendingPermissionRequests.has(keyB)).toBe(true);
+    expect(writesA).toHaveLength(1);
+    expect(writesB).toHaveLength(0);
   });
 });

@@ -1,6 +1,6 @@
 {
   "name": "chatcc-agent",
-  "version": "0.8.45",
+  "version": "0.8.51",
   "description": "CCLink Agent - bridges Claude Code CLI with instant messaging",
   "bin": {
     "chatcc": "src/cli.js"
@@ -22,11 +22,12 @@
     "restart": "node src/cli.js restart",
     "status": "node src/cli.js status",
     "code": "node src/cli.js code",
+    "pretest": "node src/native/build-file-atomic.js",
     "test": "jest --verbose --testPathPattern test",
     "test:cclink-studio": "jest --verbose --runTestsByPath test/cclink-studio-remote.test.js",
     "probe:acp": "node scripts/probe-acp-v1.js",
     "probe:claude-protocol": "node scripts/probe-claude-code-protocol.js",
-    "prepublishOnly": "npm test"
+    "prepublishOnly": "npm test -- --runInBand"
   },
   "keywords": [
     "claude",

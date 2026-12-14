@@ -23,6 +23,7 @@ const USAGE = [
   '  restart              Restart the Agent daemon',
   '  doctor <runtime>     Run runtime diagnostics (claude|codex, codex supports --runtime)',
   '  sessions             Inspect local Agent sessions',
+  '  usage <command>      Inspect usage health, sync revisions, or backfill local logs',
   '  runtimes             Inspect runtime discovery',
   '  acp probe kimi       Run an isolated Kimi ACP V1 text probe',
   '  env                  Inspect Agent environment',
@@ -447,16 +448,18 @@ function runAddClientPair(options = {}) {
 
 function cmdPair() {
   ensureDir();
+  const { readRawCredentials, assertActiveSequenceState } = require('./config');
   try {
     assertRunningDaemonLockProtocol();
+    assertActiveSequenceState();
   } catch (error) {
     console.log(`  ✗ ${error.message}`);
     process.exit(1);
     return;
   }
-  const { readPairedClients } = require('./config');
-  const hasCredentials = hasValidCredentials();
-  const hasClients = readPairedClients().length > 0;
+  // Credential expiry does not erase identity ownership. Reuse the existing
+  // identity through addClientToAgent instead of creating an orphan in cloud.
+  const hasCredentials = Boolean(readRawCredentials()?.agent_im_user_id);
   if (hasCredentials) {
     runAddClientPair({ allowCredentialsOnly: true });
   } else {

@@ -12,6 +12,7 @@ const { TerminalBridge } = require('./terminal-bridge');
 const { WorkspacePtyManager } = require('./workspace-pty-manager');
 const { GlmProxyService } = require('./glm-proxy-service');
 const { FileMutationService } = require('./file-mutation-route');
+const { RecentToolApprovalCache } = require('./tool-approval-dedupe');
 
 const BACKGROUND_MESSAGE_TYPES = new Set([
   'user_text',
@@ -82,7 +83,7 @@ function eventMatches(event = {}, match = {}) {
   if (match.to !== undefined && event.to !== match.to) return false;
   if (match.cc_type !== undefined && event.cc_type !== match.cc_type) return false;
   const payload = event.payload || {};
-  for (const key of ['request_id', 'session_id', 'tool_use_id']) {
+  for (const key of ['request_id', 'session_id', 'tool_use_id', 'state', 'requires_approval']) {
     if (match[key] !== undefined && payload[key] !== match[key]) return false;
   }
   return true;
@@ -150,10 +151,12 @@ async function createTestContext({
       return instance.createBridge(...args);
     },
   };
+  const recentToolApprovals = new RecentToolApprovalCache();
   const bridge = new RuntimeBridge(imClient, {
     runtimeRegistry,
     maxConcurrency: Number(process.env.CHATCC_TEST_MAX_CONCURRENT || 1),
     queueTimeout: Number(process.env.CHATCC_TEST_QUEUE_TIMEOUT_MS || 30000),
+    onToolApprovalTerminal: receipt => recentToolApprovals.markTerminal(receipt),
   });
   const sessions = new SessionStore(path.join(stateDir, 'sessions.json'), {
     maxSessions: Number(process.env.CHATCC_TEST_MAX_SESSIONS || 50),
@@ -206,6 +209,7 @@ async function createTestContext({
     workspaceDiscoveryOptions: { stateDir },
     runtimeRegistry,
     pairedClientIDs,
+    recentToolApprovals,
     glmProxyService,
     maintenanceService: {
       async handle(from, data) {
@@ -325,6 +329,26 @@ async function runJsonlTestTransport({
           type: 'wait_result',
           ok: false,
           match: message.match || {},
+          error: error.message,
+        })}\n`);
+      }
+      continue;
+    }
+    if (message.type === 'tool_approval_for_outbound') {
+      const timeoutMs = Math.max(1, Math.min(Number(message.timeout_ms || 5000), 30000));
+      try {
+        const event = await context.imClient.waitForOutbound(message.match || {}, timeoutMs);
+        const approvalData = {
+          ...(message.data || {}),
+          cc_type: 'tool_approval_response',
+          session_id: event.payload?.session_id || message.data?.session_id || '',
+          tool_use_id: event.payload?.tool_use_id || '',
+        };
+        await dispatch({ from: message.from, data: approvalData });
+      } catch (error) {
+        stdout.write(`${JSON.stringify({
+          type: 'error',
+          code: 'OUTBOUND_TOOL_APPROVAL_FAILED',
           error: error.message,
         })}\n`);
       }

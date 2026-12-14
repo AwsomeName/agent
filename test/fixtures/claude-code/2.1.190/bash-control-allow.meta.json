@@ -1,0 +1,7 @@
+{
+  "claude_code_version": "2.1.190",
+  "adapter_profile": "claude-code-2.1.x",
+  "scenario": "Bash can_use_tool approval followed by tool result and final answer",
+  "expected_events": ["claude_session", "tool_started", "permission_request", "tool_completed", "final_answer"],
+  "expected_final_state": "final_text"
+}

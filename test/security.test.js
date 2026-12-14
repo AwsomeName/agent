@@ -162,7 +162,7 @@ describe('resolveAndCheckIP', () => {
   });
 
   test('trusted Tencent IM image host can replace Clash fake-IP with validated public DNS chain', async () => {
-    const hostname = '1600142242-cn.rich.my-imcloud.com';
+    const hostname = 'fixture-cn.rich.my-imcloud.com';
     lookupSpy = jest.spyOn(dns, 'lookup').mockImplementation((host, options, cb) => {
       cb(null, [{ address: '198.18.0.41', family: 4 }]);
     });
@@ -184,7 +184,7 @@ describe('resolveAndCheckIP', () => {
   });
 
   test('trusted Tencent IM image host accepts the observed Clash dual-stack fake-IP pair', async () => {
-    const hostname = '1600142242-cn.rich.my-imcloud.com';
+    const hostname = 'fixture-cn.rich.my-imcloud.com';
     lookupSpy = jest.spyOn(dns, 'lookup').mockImplementation((host, options, cb) => {
       cb(null, [
         { address: '198.18.0.51', family: 4 },
@@ -210,7 +210,7 @@ describe('resolveAndCheckIP', () => {
   });
 
   test('hostname connection permission is issued only for a validated Tencent fake-IP resolution', async () => {
-    const hostname = '1600142242-cn.rich.my-imcloud.com';
+    const hostname = 'fixture-cn.rich.my-imcloud.com';
     lookupSpy = jest.spyOn(dns, 'lookup').mockImplementation((host, options, cb) => {
       cb(null, [{ address: '198.18.0.41', family: 4 }]);
     });
@@ -246,7 +246,7 @@ describe('resolveAndCheckIP', () => {
   });
 
   test('production trusted DNS uses a CA-verified hostname transport compatible with TUN proxies', async () => {
-    const hostname = '1600142242-cn.rich.my-imcloud.com';
+    const hostname = 'fixture-cn.rich.my-imcloud.com';
     const requestTransport = jest.fn((options, callback) => {
       expect(options).toMatchObject({
         protocol: 'https:',
@@ -286,7 +286,7 @@ describe('resolveAndCheckIP', () => {
   });
 
   test('trusted DNS transport retries within a fixed bound and never falls back', async () => {
-    const hostname = '1600142242-cn.rich.my-imcloud.com';
+    const hostname = 'fixture-cn.rich.my-imcloud.com';
     const query = jest.fn(async () => {
       throw new Error('simulated trusted DNS outage');
     });
@@ -304,7 +304,7 @@ describe('resolveAndCheckIP', () => {
   });
 
   test('accepts the captured Tencent accelerator CNAME family without trusting arbitrary Tencent domains', async () => {
-    const hostname = '1600142242-cn.rich.my-imcloud.com';
+    const hostname = 'fixture-cn.rich.my-imcloud.com';
     lookupSpy = jest.spyOn(dns, 'lookup').mockImplementation((host, options, cb) => {
       cb(null, [{ address: '198.18.0.41', family: 4 }]);
     });
@@ -350,7 +350,7 @@ describe('resolveAndCheckIP', () => {
   });
 
   test('trusted fallback is denied for HTTP and mixed public/private system DNS', async () => {
-    const hostname = '1600142242-cn.rich.my-imcloud.com';
+    const hostname = 'fixture-cn.rich.my-imcloud.com';
     const resolvePublicHost = jest.fn(async () => ({
       addresses: ['43.153.248.97'],
       cnameChain: [hostname, 'cn.imrich.qcloud.com'],
@@ -391,7 +391,7 @@ describe('resolveAndCheckIP', () => {
   });
 
   test('trusted fallback fails closed for unavailable DNS, private answers, or an untrusted CNAME', async () => {
-    const hostname = '1600142242-cn.rich.my-imcloud.com';
+    const hostname = 'fixture-cn.rich.my-imcloud.com';
     lookupSpy = jest.spyOn(dns, 'lookup').mockImplementation((host, options, cb) => {
       cb(null, [{ address: '198.18.0.41', family: 4 }]);
     });
@@ -454,28 +454,28 @@ describe('resolveHomePath', () => {
 });
 
 describe('buildPermissions', () => {
-  test('defaults falsy input to auto_all', () => {
+  test('defaults missing input to Runtime-owned policy', () => {
     expect(buildPermissions(null)).toEqual({
-      defaultMode: PERMISSION_MODES.AUTO_ALL,
-      fileRead: PERMISSION_ACTIONS.AUTO_ALLOW,
-      fileEdit: PERMISSION_ACTIONS.AUTO_ALLOW,
-      codeExec: PERMISSION_ACTIONS.AUTO_ALLOW,
+      defaultMode: 'runtime_default',
+      fileRead: PERMISSION_ACTIONS.CONFIRM,
+      fileEdit: PERMISSION_ACTIONS.CONFIRM,
+      codeExec: PERMISSION_ACTIONS.CONFIRM,
     });
     expect(buildPermissions(undefined)).toEqual({
-      defaultMode: PERMISSION_MODES.AUTO_ALL,
-      fileRead: PERMISSION_ACTIONS.AUTO_ALLOW,
-      fileEdit: PERMISSION_ACTIONS.AUTO_ALLOW,
-      codeExec: PERMISSION_ACTIONS.AUTO_ALLOW,
+      defaultMode: 'runtime_default',
+      fileRead: PERMISSION_ACTIONS.CONFIRM,
+      fileEdit: PERMISSION_ACTIONS.CONFIRM,
+      codeExec: PERMISSION_ACTIONS.CONFIRM,
     });
   });
 
-  test('applies auto_all defaults', () => {
+  test('empty input does not silently become auto_all', () => {
     const perms = buildPermissions({});
     expect(perms).toEqual({
-      defaultMode: PERMISSION_MODES.AUTO_ALL,
-      fileRead: PERMISSION_ACTIONS.AUTO_ALLOW,
-      fileEdit: PERMISSION_ACTIONS.AUTO_ALLOW,
-      codeExec: PERMISSION_ACTIONS.AUTO_ALLOW,
+      defaultMode: 'runtime_default',
+      fileRead: PERMISSION_ACTIONS.CONFIRM,
+      fileEdit: PERMISSION_ACTIONS.CONFIRM,
+      codeExec: PERMISSION_ACTIONS.CONFIRM,
     });
   });
 

@@ -6,36 +6,66 @@ class RecentToolApprovalCache {
     this.entries = new Map();
   }
 
-  key({ from = '', sessionID = '', toolUseID = '', approved = false } = {}) {
-    return `${from}\u0000${sessionID}\u0000${toolUseID}\u0000${approved ? '1' : '0'}`;
+  key({ from = '', sessionID = '', toolUseID = '' } = {}) {
+    return `${from}\u0000${sessionID}\u0000${toolUseID}`;
   }
 
   has(payload) {
     this.prune();
     const key = this.key(payload);
-    if (!this.entries.has(key)) return false;
-    this.entries.set(key, this.now());
+    const receipt = this.entries.get(key);
+    if (!receipt || receipt.kind === 'terminal' || receipt.approved !== payload.approved) return false;
+    receipt.timestamp = this.now();
+    this.entries.delete(key);
+    this.entries.set(key, receipt);
     return true;
   }
 
   getDecision(payload = {}) {
     this.prune();
-    const approvedKey = this.key({ ...payload, approved: true });
-    if (this.entries.has(approvedKey)) {
-      this.entries.set(approvedKey, this.now());
-      return { found: true, approved: true };
-    }
-    const deniedKey = this.key({ ...payload, approved: false });
-    if (this.entries.has(deniedKey)) {
-      this.entries.set(deniedKey, this.now());
-      return { found: true, approved: false };
+    const key = this.key(payload);
+    const receipt = this.entries.get(key);
+    if (receipt) {
+      receipt.timestamp = this.now();
+      this.entries.delete(key);
+      this.entries.set(key, receipt);
+      return {
+        found: true,
+        ...(receipt.kind === 'terminal' ? { terminal: true } : {}),
+        approved: receipt.approved,
+        ...(receipt.result ? { result: receipt.result } : {}),
+      };
     }
     return { found: false, approved: null };
   }
 
   mark(payload) {
     this.prune();
-    this.entries.set(this.key(payload), this.now());
+    const key = this.key(payload);
+    this.entries.delete(key);
+    this.entries.set(key, {
+      kind: 'decision',
+      approved: payload.approved === true,
+      result: payload.result || null,
+      timestamp: this.now(),
+    });
+    this.trim();
+  }
+
+  markTerminal(payload) {
+    this.prune();
+    const key = this.key(payload);
+    this.entries.delete(key);
+    this.entries.set(key, {
+      kind: 'terminal',
+      approved: null,
+      result: payload.result || null,
+      timestamp: this.now(),
+    });
+    this.trim();
+  }
+
+  trim() {
     while (this.entries.size > this.maxEntries) {
       for (const key of this.entries.keys()) {
         this.entries.delete(key);
@@ -46,8 +76,8 @@ class RecentToolApprovalCache {
 
   prune() {
     const cutoff = this.now() - this.ttlMs;
-    for (const [key, timestamp] of this.entries.entries()) {
-      if (timestamp < cutoff) this.entries.delete(key);
+    for (const [key, receipt] of this.entries.entries()) {
+      if (receipt.timestamp < cutoff) this.entries.delete(key);
     }
   }
 }

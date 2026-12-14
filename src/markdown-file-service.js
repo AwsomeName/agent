@@ -3,14 +3,18 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-const { isSensitivePath } = require('./file-service');
-const { workspaceID } = require('./workspace-discovery');
-const { BLOCKED_ROOTS } = require('./security');
+const { canonicalizeJCS } = require('./file-mutation-fingerprint');
+const {
+  resolveMarkdownTarget,
+  resolveMarkdownWorkspace,
+} = require('./markdown-path-policy');
 
 const MAX_MARKDOWN_BYTES = 4096;
+const MAX_CHUNKED_MARKDOWN_BYTES = 256 * 1024;
+const DOWNLOAD_CHUNK_BYTES = 6 * 1024;
 const MAX_PATH_BYTES = 1024;
 const MAX_ID_BYTES = 128;
-const SAFE_RESPONSE_BYTES = 9000;
+const SAFE_RESPONSE_BYTES = 11_264;
 
 function codedError(code, message) {
   const error = new Error(message);
@@ -20,10 +24,6 @@ function codedError(code, message) {
 
 function sha256(value) {
   return crypto.createHash('sha256').update(value).digest('hex');
-}
-
-function within(candidate, root, allowRoot = true) {
-  return (allowRoot && candidate === root) || candidate.startsWith(`${root}${path.sep}`);
 }
 
 function validUTF8(bytes) {
@@ -65,12 +65,31 @@ function identityToken(workspaceIDValue, relativePath, stat, contentSha256) {
   }), 'utf8'));
 }
 
+function readFingerprint(from, agentID, data) {
+  const object = {
+    actual_sender: from,
+    agent_id: agentID,
+    authorization_scope: 'paired_workspace_markdown',
+    workspace_id: data.workspace_id,
+    workspace_path: data.workspace_path,
+    path: data.path,
+    file_identity: data.file_identity,
+    content_sha256: data.content_sha256,
+    total_bytes: data.total_bytes,
+    chunk_size: data.chunk_size,
+    chunk_count: data.chunk_count,
+    read_operation_id: data.read_operation_id,
+  };
+  return sha256(Buffer.from(canonicalizeJCS(object), 'utf8'));
+}
+
 class MarkdownFileService {
   constructor(options = {}) {
     this.imClient = options.imClient;
     this.agentID = String(options.agentID || '');
     this.pairedClientIDs = options.pairedClientIDs || new Set();
     this.executor = options.executor;
+    this.chunkedSaveAvailable = options.chunkedSaveAvailable === true;
     this.io = options.fsPromises || fs.promises;
     this.homeDir = options.homeDir || os.homedir();
   }
@@ -80,7 +99,11 @@ class MarkdownFileService {
     return {
       file_markdown_open_v3: available,
       file_markdown_save_v3: available,
+      file_markdown_open_v4: available,
+      file_markdown_download_v2: available,
+      file_markdown_save_chunked_v1: available && this.chunkedSaveAvailable,
       file_markdown_inline_max_bytes: MAX_MARKDOWN_BYTES,
+      file_markdown_chunked_max_bytes: MAX_CHUNKED_MARKDOWN_BYTES,
     };
   }
 
@@ -88,12 +111,14 @@ class MarkdownFileService {
     if (!this.pairedClientIDs.has(from)) return true;
     const responseType = data.cc_type === 'file_markdown_save_v3_request'
       ? 'file_markdown_save_v3_response'
-      : 'file_markdown_open_v3_response';
+      : data.cc_type === 'file_markdown_open_v4_request'
+        ? 'file_markdown_open_v4_response'
+        : 'file_markdown_open_v3_response';
     try {
       this._validateCommon(data);
       const response = data.cc_type === 'file_markdown_save_v3_request'
         ? await this._save(data)
-        : await this._open(data);
+        : await this._open(data, from);
       await this._reply(from, responseType, response, data);
     } catch (error) {
       await this._reply(from, responseType, {
@@ -108,8 +133,62 @@ class MarkdownFileService {
     return true;
   }
 
+  async handleBoundDownload(from, data = {}) {
+    if (!this.pairedClientIDs.has(from)) return true;
+    try {
+      this._validateBoundDownload(data);
+      const snapshot = await this._stableSnapshot(data, MAX_CHUNKED_MARKDOWN_BYTES);
+      if (snapshot.sha256 !== data.content_sha256
+        || snapshot.fileIdentity !== data.file_identity
+        || snapshot.bytes.length !== data.total_bytes
+        || readFingerprint(from, this.agentID, data) !== data.read_fingerprint) {
+        throw codedError('FILE_CONTENT_UNSTABLE', 'Markdown download baseline changed');
+      }
+      const offset = data.chunk_index * DOWNLOAD_CHUNK_BYTES;
+      const bytes = snapshot.bytes.subarray(
+        offset,
+        Math.min(offset + DOWNLOAD_CHUNK_BYTES, snapshot.bytes.length)
+      );
+      await this._reply(from, 'file_download_response', {
+        status: 'ok',
+        download_v: 2,
+        authorization_scope: 'paired_workspace_markdown',
+        workspace_path: data.workspace_path,
+        read_operation_id: data.read_operation_id,
+        read_fingerprint: data.read_fingerprint,
+        file_identity: data.file_identity,
+        content_sha256: data.content_sha256,
+        total_bytes: data.total_bytes,
+        chunk_size: DOWNLOAD_CHUNK_BYTES,
+        chunk_count: data.chunk_count,
+        chunk_index: data.chunk_index,
+        offset,
+        next_offset: offset + bytes.length,
+        done: data.chunk_index === data.chunk_count - 1,
+        decoded_bytes: bytes.length,
+        chunk_sha256: sha256(bytes),
+        content_base64: bytes.toString('base64'),
+      }, data);
+    } catch (error) {
+      await this._reply(from, 'file_download_response', {
+        status: 'error',
+        download_v: 2,
+        code: error.code || 'FILE_MARKDOWN_FAILED',
+        message: String(error.message || 'Markdown download failed').slice(0, 512),
+        workspace_path: typeof data.workspace_path === 'string' ? data.workspace_path : '',
+        read_operation_id: typeof data.read_operation_id === 'string' ? data.read_operation_id : '',
+        read_fingerprint: typeof data.read_fingerprint === 'string' ? data.read_fingerprint : '',
+      }, data);
+    }
+    return true;
+  }
+
   _validateCommon(data) {
-    if (!['file_markdown_open_v3_request', 'file_markdown_save_v3_request'].includes(data.cc_type)
+    if (![
+      'file_markdown_open_v3_request',
+      'file_markdown_save_v3_request',
+      'file_markdown_open_v4_request',
+    ].includes(data.cc_type)
       || data.v !== 2 || data.min_v !== 2
       || data.session_id !== undefined
       || data.agent_id !== this.agentID) {
@@ -137,73 +216,76 @@ class MarkdownFileService {
     }
   }
 
+  _validateBoundDownload(data) {
+    if (data.cc_type !== 'file_download_request'
+      || data.v !== 2 || data.min_v !== 2
+      || data.download_v !== 2
+      || data.authorization_scope !== 'paired_workspace_markdown'
+      || data.session_id !== undefined
+      || data.file_scope !== undefined
+      || data.agent_id !== this.agentID) {
+      throw codedError('FILE_INVALID_REQUEST', 'Bound Markdown download identity is invalid');
+    }
+    for (const field of [
+      'request_id', 'trace_id', 'workspace_id', 'workspace_path', 'path',
+      'read_operation_id', 'read_fingerprint', 'file_identity', 'content_sha256',
+    ]) {
+      const value = data[field];
+      const limit = ['workspace_path', 'path'].includes(field) ? MAX_PATH_BYTES : MAX_ID_BYTES;
+      if (typeof value !== 'string' || !value
+        || Buffer.byteLength(value, 'utf8') > limit
+        || /[\u0000-\u001f\u007f]/.test(value)) {
+        throw codedError('FILE_INVALID_REQUEST', `${field} is invalid`);
+      }
+    }
+    const expectedCount = data.total_bytes === 0
+      ? 0
+      : Math.ceil(data.total_bytes / DOWNLOAD_CHUNK_BYTES);
+    if (!/^[0-9a-f]{64}$/.test(data.read_fingerprint)
+      || !/^[0-9a-f]{64}$/.test(data.file_identity)
+      || !/^[0-9a-f]{64}$/.test(data.content_sha256)
+      || !Number.isSafeInteger(data.total_bytes)
+      || data.total_bytes < 1
+      || data.total_bytes > MAX_CHUNKED_MARKDOWN_BYTES
+      || data.chunk_size !== DOWNLOAD_CHUNK_BYTES
+      || data.chunk_count !== expectedCount
+      || !Number.isSafeInteger(data.chunk_index)
+      || data.chunk_index < 0
+      || data.chunk_index >= data.chunk_count
+      || data.offset !== data.chunk_index * DOWNLOAD_CHUNK_BYTES) {
+      throw codedError('FILE_INVALID_REQUEST', 'Bound Markdown download metadata is invalid');
+    }
+  }
+
   async _workspace(data) {
-    if (!path.isAbsolute(data.workspace_path)) {
-      throw codedError('FILE_WORKSPACE_DENIED', 'workspace_path must be absolute');
-    }
-    const home = await this.io.realpath(this.homeDir);
-    const lexical = path.resolve(data.workspace_path);
-    const canonical = await this.io.realpath(lexical);
-    if (canonical !== lexical || canonical === home || !within(canonical, home, false)
-      || workspaceID(canonical) !== data.workspace_id
-      || BLOCKED_ROOTS.some(blocked => within(canonical, blocked))) {
-      throw codedError('FILE_WORKSPACE_DENIED', 'Markdown workspace is not authorized');
-    }
-    const stat = await this.io.lstat(canonical);
-    if (!stat.isDirectory()) {
-      throw codedError('FILE_WORKSPACE_DENIED', 'Markdown workspace is not a directory');
-    }
-    await this._assertNoSymlinks(home, canonical);
-    return { canonical, workspaceID: data.workspace_id };
+    return resolveMarkdownWorkspace({
+      workspacePath: data.workspace_path,
+      workspaceID: data.workspace_id,
+      homeDir: this.homeDir,
+      fsPromises: this.io,
+    });
   }
 
   async _target(data) {
     const workspace = await this._workspace(data);
-    const requested = data.path;
-    if (path.isAbsolute(requested) || path.extname(requested).toLowerCase() !== '.md'
-      || path.normalize(requested) !== requested || requested === '.' || requested === '..') {
-      throw codedError('FILE_WORKSPACE_DENIED', 'Markdown path is invalid');
-    }
-    const lexical = path.resolve(workspace.canonical, requested);
-    if (!within(lexical, workspace.canonical, false) || isSensitivePath(lexical)) {
-      throw codedError('FILE_WORKSPACE_DENIED', 'Markdown path is not authorized');
-    }
-    await this._assertNoSymlinks(workspace.canonical, lexical);
-    const canonical = await this.io.realpath(lexical);
-    if (canonical !== lexical || !within(canonical, workspace.canonical, false)) {
-      throw codedError('FILE_SYMLINK_DENIED', 'Markdown target is a symbolic link');
-    }
-    const stat = await this.io.lstat(lexical);
-    if (stat.isSymbolicLink()) throw codedError('FILE_SYMLINK_DENIED', 'Markdown target is a symbolic link');
-    if (!stat.isFile()) throw codedError('FILE_NOT_REGULAR', 'Markdown target is not a regular file');
-    if (Number(stat.nlink) !== 1) throw codedError('FILE_HARDLINK_DENIED', 'Markdown hard links are not supported');
-    return { workspace, lexical, stat, relativePath: requested };
+    return resolveMarkdownTarget({
+      workspace,
+      relativePath: data.path,
+      fsPromises: this.io,
+    });
   }
 
-  async _assertNoSymlinks(root, target) {
-    const relative = path.relative(root, target);
-    if (!relative || relative === '.') return;
-    let current = root;
-    for (const part of relative.split(path.sep)) {
-      current = path.join(current, part);
-      const stat = await this.io.lstat(current);
-      if (stat.isSymbolicLink()) {
-        throw codedError('FILE_SYMLINK_DENIED', 'Markdown path contains a symbolic link');
-      }
-    }
-  }
-
-  async _snapshot(data) {
+  async _snapshot(data, maxBytes = MAX_MARKDOWN_BYTES) {
     const target = await this._target(data);
-    if (target.stat.size > MAX_MARKDOWN_BYTES) {
-      throw codedError('FILE_SIZE_LIMIT', 'Markdown file exceeds 4096 bytes');
+    if (target.stat.size > maxBytes) {
+      throw codedError('FILE_SIZE_LIMIT', `Markdown file exceeds ${maxBytes} bytes`);
     }
     const noFollow = fs.constants.O_NOFOLLOW || 0;
     let handle = null;
     try {
       handle = await this.io.open(target.lexical, fs.constants.O_RDONLY | noFollow);
       const before = await handle.stat();
-      if (!before.isFile() || Number(before.nlink) !== 1 || before.size > MAX_MARKDOWN_BYTES) {
+      if (!before.isFile() || Number(before.nlink) !== 1 || before.size > maxBytes) {
         throw codedError('FILE_NOT_REGULAR', 'Markdown target changed');
       }
       const bytes = await handle.readFile();
@@ -233,17 +315,50 @@ class MarkdownFileService {
     }
   }
 
-  async _stableSnapshot(data) {
+  async _stableSnapshot(data, maxBytes = MAX_MARKDOWN_BYTES) {
     try {
-      return await this._snapshot(data);
+      return await this._snapshot(data, maxBytes);
     } catch (error) {
       if (error.code !== 'FILE_CONTENT_UNSTABLE') throw error;
-      return this._snapshot(data);
+      return this._snapshot(data, maxBytes);
     }
   }
 
-  async _open(data) {
-    const snapshot = await this._stableSnapshot(data);
+  async _open(data, from) {
+    const chunked = data.cc_type === 'file_markdown_open_v4_request';
+    const snapshot = await this._stableSnapshot(
+      data,
+      chunked ? MAX_CHUNKED_MARKDOWN_BYTES : MAX_MARKDOWN_BYTES
+    );
+    if (chunked) {
+      const readOperationID = crypto.randomUUID();
+      const chunkCount = snapshot.bytes.length === 0
+        ? 0
+        : Math.ceil(snapshot.bytes.length / DOWNLOAD_CHUNK_BYTES);
+      const fingerprintData = {
+        ...data,
+        read_operation_id: readOperationID,
+        file_identity: snapshot.fileIdentity,
+        content_sha256: snapshot.sha256,
+        total_bytes: snapshot.bytes.length,
+        chunk_size: DOWNLOAD_CHUNK_BYTES,
+        chunk_count: chunkCount,
+      };
+      return {
+        status: 'opened',
+        agent_id: this.agentID,
+        workspace_id: data.workspace_id,
+        workspace_path: data.workspace_path,
+        path: data.path,
+        read_operation_id: readOperationID,
+        read_fingerprint: readFingerprint(from, this.agentID, fingerprintData),
+        content_sha256: snapshot.sha256,
+        total_bytes: snapshot.bytes.length,
+        file_identity: snapshot.fileIdentity,
+        chunk_size: DOWNLOAD_CHUNK_BYTES,
+        chunk_count: chunkCount,
+      };
+    }
     return {
       status: 'opened',
       agent_id: this.agentID,
@@ -322,6 +437,10 @@ class MarkdownFileService {
 }
 
 module.exports = {
+  DOWNLOAD_CHUNK_BYTES,
+  MAX_CHUNKED_MARKDOWN_BYTES,
   MarkdownFileService,
   MAX_MARKDOWN_BYTES,
+  identityToken,
+  readFingerprint,
 };

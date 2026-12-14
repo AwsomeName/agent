@@ -483,25 +483,7 @@ function summarizeTerminalCommand(input) {
 }
 
 function buildPermissions(data) {
-  const { normalizePermission, PERMISSION_MODES, PERMISSION_ACTIONS } = require('./constants');
-  if (!data) {
-    return {
-      defaultMode: PERMISSION_MODES.AUTO_ALL,
-      fileRead: PERMISSION_ACTIONS.AUTO_ALLOW,
-      fileEdit: PERMISSION_ACTIONS.AUTO_ALLOW,
-      codeExec: PERMISSION_ACTIONS.AUTO_ALLOW,
-    };
-  }
-  const defaultMode = normalizePermission(data.default_mode || PERMISSION_MODES.AUTO_ALL);
-  const defaultAction = defaultMode === PERMISSION_MODES.AUTO_ALL
-    ? PERMISSION_ACTIONS.AUTO_ALLOW
-    : PERMISSION_ACTIONS.CONFIRM;
-  return {
-    defaultMode,
-    fileRead: normalizePermission(data.file_read || defaultAction),
-    fileEdit: normalizePermission(data.file_edit || defaultAction),
-    codeExec: normalizePermission(data.code_exec || defaultAction),
-  };
+  return require('./runtime-permission-profile').buildPermissions(data);
 }
 
 module.exports = {

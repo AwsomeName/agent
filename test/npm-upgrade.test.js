@@ -149,7 +149,7 @@ describe('npm upgrade repair', () => {
   });
 
   test('agent upgrade handler serializes npm installs', () => {
-    const source = fs.readFileSync(path.join(__dirname, '..', '..', 'agent', 'src', 'agent-maintenance-service.js'), 'utf8');
+    const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'agent-maintenance-service.js'), 'utf8');
     expect(source).toContain('this.upgradeInProgress = false');
     expect(source).toContain('if (this.upgradeInProgress)');
     expect(source).toContain('Agent 升级已在进行，请稍后刷新状态');
@@ -196,7 +196,7 @@ describe('npm upgrade repair', () => {
       oldVersion: '0.8.26',
       targetVersion: '0.8.27',
     }, {
-      currentNpmPrefix: () => '/home/lc/.npm-global',
+      currentNpmPrefix: () => '/home/test/.npm-global',
       installPackageWithRenameRepair: () => ({
         output: 'updated chatcc-agent',
         repaired: false,

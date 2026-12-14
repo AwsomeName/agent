@@ -107,6 +107,183 @@ function fakeRuntime(id, command, bridge) {
 }
 
 describe('CCLink Studio Runtime HTTP failure lifecycle', () => {
+  test('successful SSE completion returns the actual runtime session id for the next turn', async () => {
+    const runRuntimeSession = jest.fn(async (_principal, body) => ({
+      ok: true,
+      session_id: body.session_id,
+      runtime: 'claude_code',
+      runtime_session_id: body.runtime_session_id || 'runtime-session-first',
+      events: [],
+    }));
+    const { server } = runtimeServer(runRuntimeSession);
+    await listen(server);
+    try {
+      const first = await request(server, {
+        body: { request_id: 'req-first', session_id: 'sess-stream' },
+        traceID: 'trace-first',
+      });
+      expect(first.status).toBe(200);
+      expect(first.body.match(/event: done/g)).toHaveLength(1);
+      expect(first.body).toContain('"request_id":"req-first"');
+      expect(first.body).toContain('"session_id":"sess-stream"');
+      expect(first.body).toContain('"runtime_session_id":"runtime-session-first"');
+
+      const second = await request(server, {
+        body: {
+          request_id: 'req-second',
+          session_id: 'sess-stream',
+          runtime_session_id: 'runtime-session-first',
+        },
+        traceID: 'trace-second',
+      });
+      expect(second.status).toBe(200);
+      expect(second.body).toContain('"runtime_session_id":"runtime-session-first"');
+      expect(runRuntimeSession).toHaveBeenNthCalledWith(
+        2,
+        expect.any(Object),
+        expect.objectContaining({ runtime_session_id: 'runtime-session-first' }),
+        'trace-second',
+        expect.any(Function)
+      );
+    } finally {
+      await close(server);
+    }
+  });
+
+  test('SSE completion without a runtime session id sends one error and no done event', async () => {
+    const runRuntimeSession = jest.fn(async (_principal, _body, _traceID, onEvent) => {
+      await onEvent({ type: 'text', request_id: 'req-missing-id', text: 'partial' });
+      return {
+        ok: true,
+        session_id: 'sess-missing-id',
+        runtime: 'claude_code',
+        runtime_session_id: '   ',
+        events: [],
+      };
+    });
+    const { server } = runtimeServer(runRuntimeSession);
+    await listen(server);
+    try {
+      const response = await request(server, {
+        body: { request_id: 'req-missing-id', session_id: 'sess-missing-id' },
+        traceID: 'trace-missing-id',
+      });
+      expect(response.status).toBe(200);
+      expect(response.body.match(/event: error/g)).toHaveLength(1);
+      expect(response.body).toContain(`"code":"${REMOTE_ERROR_CODES.RUNTIME_SESSION_ID_MISSING}"`);
+      expect(response.body).toContain('"request_id":"req-missing-id"');
+      expect(response.body).toContain('"session_id":"sess-missing-id"');
+      expect(response.body).not.toContain('event: done');
+    } finally {
+      await close(server);
+    }
+  });
+
+  test.each([
+    ['a returned runtime session id', 'runtime-session-after-error', false],
+    ['no returned runtime session id', '', false],
+    ['a later Runtime rejection', 'runtime-session-after-error', true],
+  ])('a terminal Runtime error stays the only SSE terminal with %s', async (_name, runtimeSessionId, rejectAfterError) => {
+    const runRuntimeSession = jest.fn(async (_principal, _body, _traceID, onEvent) => {
+      await onEvent({
+        type: 'error',
+        request_id: 'req-runtime-error',
+        session_id: 'sess-runtime-error',
+        code: 'RUNTIME_FAILED',
+        message: 'runtime failed',
+        exit_code: 1,
+        final: true,
+      });
+      if (rejectAfterError) throw new Error('late bridge rejection');
+      return {
+        ok: true,
+        session_id: 'sess-runtime-error',
+        runtime: 'claude_code',
+        runtime_session_id: runtimeSessionId,
+        events: [],
+      };
+    });
+    const { server } = runtimeServer(runRuntimeSession);
+    await listen(server);
+    try {
+      const response = await request(server, {
+        body: { request_id: 'req-runtime-error', session_id: 'sess-runtime-error' },
+        traceID: 'trace-runtime-error',
+      });
+      expect(response.status).toBe(200);
+      expect(response.body.match(/event: error/g)).toHaveLength(1);
+      expect(response.body).toContain('"code":"RUNTIME_FAILED"');
+      expect(response.body).not.toContain(REMOTE_ERROR_CODES.RUNTIME_SESSION_ID_MISSING);
+      expect(response.body).not.toContain(REMOTE_ERROR_CODES.INTERNAL);
+      expect(response.body).not.toContain('event: done');
+    } finally {
+      await close(server);
+    }
+  });
+
+  test('real Studio Runtime handoff captures the first session callback and resumes it unchanged', async () => {
+    const root = fs.mkdtempSync(path.join(os.homedir(), '.studio-runtime-resume-'));
+    const concreteBridge = {
+      handleUserText: jest.fn(async (_from, _content, _sessionID, options) => {
+        if (!options.runtimeSessionId) {
+          options.onClaudeSessionId('runtime-session-from-callback');
+        }
+      }),
+      killAll: jest.fn(async () => {}),
+    };
+    const runtimeRegistry = new RuntimeRegistry({
+      runtimeIDs: ['claude_code'],
+      defaultRuntimeID: 'claude_code',
+      loadDiscovery: jest.fn(async () => [runtimeDescriptor('claude_code', '/worker/claude')]),
+      runtimeFactory: (id, descriptor) => fakeRuntime(id, descriptor.command, concreteBridge),
+    });
+    await runtimeRegistry.refresh();
+    const studio = new CCLinkStudioRemoteRuntime({
+      workspaceRoot: root,
+      runtimeRegistry,
+      allowMockToken: true,
+      autoRefresh: false,
+    });
+    const { server } = createCCLinkStudioRemoteServer({
+      runtime: studio,
+      allowMockToken: true,
+    });
+    await listen(server);
+    try {
+      const common = {
+        token: `mock:studio-http-client:*:${root}`,
+        session_id: 'sess-real-resume',
+        runtime: 'claude_code',
+        workspace_path: root,
+        prompt: 'hello',
+      };
+      const first = await request(server, {
+        body: { ...common, request_id: 'req-real-first' },
+        traceID: 'trace-real-first',
+      });
+      expect(first.status).toBe(200);
+      expect(first.body).toContain('"runtime_session_id":"runtime-session-from-callback"');
+
+      const second = await request(server, {
+        body: {
+          ...common,
+          request_id: 'req-real-second',
+          runtime_session_id: 'runtime-session-from-callback',
+        },
+        traceID: 'trace-real-second',
+      });
+      expect(second.status).toBe(200);
+      expect(concreteBridge.handleUserText).toHaveBeenCalledTimes(2);
+      expect(concreteBridge.handleUserText.mock.calls[1][3]).toEqual(expect.objectContaining({
+        runtimeSessionId: 'runtime-session-from-callback',
+        claudeSessionId: 'runtime-session-from-callback',
+      }));
+    } finally {
+      await close(server);
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test.each([
     ['pending', 'RUNTIME_STATUS_PENDING', 503],
     ['unavailable', 'RUNTIME_UNAVAILABLE', 503],
@@ -482,6 +659,10 @@ describe('CCLink Studio stale Runtime Registry refresh', () => {
       autoRefresh: false,
     });
     const principal = { clientId: 'studio-client', scopes: ['server:meta'], workspaceRoots: [root] };
+    const runtimeProbePrincipal = {
+      ...principal,
+      scopes: ['server:meta', 'runtime:probe'],
+    };
 
     try {
       const results = Array.from({ length: 100 }, (_, index) => (
@@ -490,13 +671,23 @@ describe('CCLink Studio stale Runtime Registry refresh', () => {
       expect(loadDiscovery).toHaveBeenCalledTimes(2);
       expect(results.every(result => result.server_meta.runtime_inventory.stale === true)).toBe(true);
       expect(results.every(result => (
-        result.server_meta.runtime_inventory.runtimes[0].command === '/worker/claude-v1'
+        result.server_meta.runtime_inventory.count === 1
+      ))).toBe(true);
+      expect(results.every(result => !Object.prototype.hasOwnProperty.call(
+        result.server_meta.runtime_inventory,
+        'runtimes'
+      ))).toBe(true);
+      expect(results.every(result => (
+        result.server_meta.runtimes[0].command === undefined
       ))).toBe(true);
 
       secondDiscovery.resolve([runtimeDescriptor('claude_code', '/worker/claude-v2')]);
       await runtimeRegistry._refreshPromise;
       const next = studio.serverMeta(principal, 'trace-after-refresh');
-      expect(next.server_meta.runtime_inventory.runtimes[0].command).toBe('/worker/claude-v2');
+      expect(next.server_meta.runtime_inventory.count).toBe(1);
+      expect(next.server_meta.runtime_inventory).not.toHaveProperty('runtimes');
+      expect(studio.runtimeProbe(runtimeProbePrincipal, {}, 'trace-after-refresh-probe')
+        .runtime_probe.runtimes[0].command).toBe('/worker/claude-v2');
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }

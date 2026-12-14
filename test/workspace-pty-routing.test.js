@@ -78,11 +78,11 @@ describe('workspace PTY route and capability contract', () => {
 
   test('production index has one daemon manager and no PTY message switch fallback', () => {
     const source = fs.readFileSync(
-      path.join(__dirname, '..', '..', 'agent', 'src', 'index.js'),
+      path.join(__dirname, '..', 'src', 'index.js'),
       'utf8'
     );
     const routerSource = fs.readFileSync(
-      path.join(__dirname, '..', '..', 'agent', 'src', 'agent-message-router.js'),
+      path.join(__dirname, '..', 'src', 'agent-message-router.js'),
       'utf8'
     );
 

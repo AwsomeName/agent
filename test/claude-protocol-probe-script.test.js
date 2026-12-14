@@ -15,7 +15,8 @@ function runProbe(command, cwd) {
     path.join(__dirname, '../scripts/probe-claude-code-protocol.js'),
     '--command', command,
     '--cwd', cwd,
-    '--timeout-ms', '1000',
+    // Allow time for a cold Node executable launch on busy CI hosts.
+    '--timeout-ms', '10000',
   ], {
     cwd,
     encoding: 'utf8',
@@ -37,7 +38,6 @@ describe('Claude protocol probe script', () => {
     const fakeClaude = makeExecutableScript(tmpDir, 'fake-claude-ok.js', `
 process.stdout.write(JSON.stringify({ type: 'system', subtype: 'init', session_id: 'fake-session', claude_code_version: '2.1.190' }) + '\\n');
 let sawUser = false;
-let sawControlResponse = false;
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', (chunk) => {
   for (const line of chunk.split('\\n')) {
@@ -57,20 +57,24 @@ process.stdin.on('data', (chunk) => {
       }) + '\\n');
     }
     if (event.type === 'control_response') {
-      sawControlResponse = true;
+      if (event.response?.request_id !== 'ctrl-1' ||
+          event.response?.subtype !== 'success' ||
+          event.response?.response?.behavior !== 'allow') process.exit(2);
       process.stdout.write(JSON.stringify({ type: 'result', result: 'OK' }) + '\\n');
       process.exit(0);
     }
   }
 });
-setTimeout(() => process.exit(sawControlResponse ? 0 : 1), 500);
 `);
 
     const result = runProbe(fakeClaude, tmpDir);
 
     expect(result.status).toBe(0);
-    expect(result.stdout).toContain('"ok": true');
-    expect(result.stdout).toContain('"controls"');
+    const report = JSON.parse(result.stdout);
+    expect(report.ok).toBe(true);
+    expect(report.controls).toEqual([
+      expect.objectContaining({ requestId: 'ctrl-1', response: expect.objectContaining({ behavior: 'allow' }) }),
+    ]);
   });
 
   test('exits non-zero when no control request is observed', () => {

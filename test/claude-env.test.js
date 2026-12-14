@@ -44,7 +44,7 @@ describe('Claude child environment policy', () => {
   test('uses Claude settings first by stripping inherited route and model env only', () => {
     const home = tempHome();
     const result = prepareClaudeChildEnv({
-      HOME: '/Users/lc',
+      HOME: '/Users/test',
       PATH: '/opt/homebrew/bin:/usr/bin',
       ANTHROPIC_BASE_URL: 'https://api.deepseek.com/anthropic',
       ANTHROPIC_DEFAULT_SONNET_MODEL: 'deepseek-chat',
@@ -55,7 +55,7 @@ describe('Claude child environment policy', () => {
         effective: {
           model: 'gpt-5.5',
           env: {
-            ANTHROPIC_BASE_URL: 'https://token.brioi.com',
+            ANTHROPIC_BASE_URL: 'https://token.example.invalid',
           },
         },
       },
@@ -86,7 +86,7 @@ describe('Claude child environment policy', () => {
       resolvedSettings: {
         effective: {
           env: {
-            ANTHROPIC_BASE_URL: 'https://token.brioi.com',
+            ANTHROPIC_BASE_URL: 'https://token.example.invalid',
           },
         },
       },
@@ -178,7 +178,7 @@ describe('Claude child environment policy', () => {
       resolvedSettings: {
         effective: {
           model: 'gpt-5.5',
-          env: { ANTHROPIC_BASE_URL: 'https://token.brioi.com' },
+          env: { ANTHROPIC_BASE_URL: 'https://token.example.invalid' },
         },
       },
     });

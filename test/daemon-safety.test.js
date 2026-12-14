@@ -77,7 +77,7 @@ describe('daemon safety', () => {
     );
 
     expect(pair.indexOf('assertRunningDaemonLockProtocol()'))
-      .toBeLessThan(pair.indexOf('readPairedClients'));
+      .toBeLessThan(pair.indexOf('assertActiveSequenceState()'));
     expect(unpair.indexOf('assertRunningDaemonLockProtocol()'))
       .toBeLessThan(unpair.indexOf("callCloudFunction('agentUnpairClient'"));
     expect(main.indexOf('publishDaemonProtocol(CHATCC_DIR)'))

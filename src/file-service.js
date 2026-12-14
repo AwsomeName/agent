@@ -211,14 +211,19 @@ async function checkPathPermission(resolvedPath, allowedRoots, sessionConstraint
   let realPath;
   try {
     realPath = await fsPromises.realpath(resolvedPath);
-  } catch {
-    return { status: 'deny', realPath: null };
+  } catch (error) {
+    return {
+      status: 'deny',
+      realPath: null,
+      reason: 'realpath_failed',
+      fsErrorCode: error?.code || 'UNKNOWN',
+    };
   }
 
   // Block system directories
   for (const blocked of BLOCKED_ROOTS) {
     if (realPath === blocked || realPath.startsWith(blocked + path.sep)) {
-      return { status: 'deny', realPath };
+      return { status: 'deny', realPath, reason: 'blocked_root', blockedRoot: blocked };
     }
   }
 
@@ -228,19 +233,26 @@ async function checkPathPermission(resolvedPath, allowedRoots, sessionConstraint
     let wp;
     try {
       wp = await fsPromises.realpath(sessionConstraint.workspacePath);
-    } catch {
-      return { status: 'deny', realPath };
+    } catch (error) {
+      return {
+        status: 'deny',
+        realPath,
+        reason: 'session_workspace_realpath_failed',
+        fsErrorCode: error?.code || 'UNKNOWN',
+      };
     }
-    if (realPath !== wp && !realPath.startsWith(wp + path.sep)) return { status: 'deny', realPath };
+    if (realPath !== wp && !realPath.startsWith(wp + path.sep)) {
+      return { status: 'deny', realPath, reason: 'outside_session_workspace' };
+    }
   }
 
   // Sensitive paths always require confirmation, even when HOME or another
   // parent directory is configured as a workspace/allowed root.
   if (isSensitivePath(realPath)) {
-    return { status: 'confirm', realPath };
+    return { status: 'confirm', realPath, reason: 'sensitive_path_confirmation_required' };
   }
 
-  if (sessionConstraint) return { status: 'allow', realPath };
+  if (sessionConstraint) return { status: 'allow', realPath, reason: 'session_workspace' };
 
   // Check if inside an allowed root (session workspace)
   for (const root of allowedRoots) {
@@ -251,17 +263,17 @@ async function checkPathPermission(resolvedPath, allowedRoots, sessionConstraint
       continue;
     }
     if (realPath === realRoot || realPath.startsWith(realRoot + path.sep)) {
-      return { status: 'allow', realPath };
+      return { status: 'allow', realPath, reason: 'allowed_root' };
     }
   }
 
   // Regular home directory access
   if (realPath === HOME_DIR || realPath.startsWith(HOME_DIR + path.sep)) {
-    return { status: 'allow', realPath };
+    return { status: 'allow', realPath, reason: 'home_directory' };
   }
 
   // Outside home and outside allowed roots
-  return { status: 'deny', realPath };
+  return { status: 'deny', realPath, reason: 'outside_allowed_roots' };
 }
 
 class FileService {
@@ -298,18 +310,52 @@ class FileService {
     return false;
   }
 
-  async checkPermission(from, resolvedPath, operation, sessionConstraint) {
+  async checkPermissionDetailed(from, resolvedPath, operation, sessionConstraint) {
     const allowedRoots = this._getAllowedRoots();
     const perm = await checkPathPermission(resolvedPath, allowedRoots, sessionConstraint, this._fs);
+    const decision = {
+      allowed: false,
+      realPath: perm.realPath,
+      reason: perm.reason || 'unknown',
+      fsErrorCode: perm.fsErrorCode || null,
+      blockedRoot: perm.blockedRoot || null,
+      allowedRootCount: allowedRoots.length,
+      sessionConstrained: Boolean(sessionConstraint),
+    };
 
-    if (perm.status === 'allow') return perm.realPath;
-    if (perm.status === 'deny') return false;
+    if (perm.status === 'allow') return { ...decision, allowed: true };
+    if (perm.status === 'deny') return decision;
 
     // status === 'confirm' — send permission request to app
-    if (this._isApprovedPath(from, perm.realPath)) return perm.realPath;
-    if (!this._requestPermission) return false;
+    if (this._isApprovedPath(from, perm.realPath)) {
+      return { ...decision, allowed: true, reason: 'sensitive_path_previously_approved' };
+    }
+    if (!this._requestPermission) {
+      return { ...decision, reason: 'sensitive_path_confirmation_unavailable' };
+    }
     const approved = await this._requestPermission(from, perm.realPath, operation);
-    return approved ? perm.realPath : false;
+    return approved
+      ? { ...decision, allowed: true, reason: 'sensitive_path_confirmation_approved' }
+      : { ...decision, reason: 'sensitive_path_confirmation_rejected_or_timed_out' };
+  }
+
+  async checkPermission(from, resolvedPath, operation, sessionConstraint) {
+    const decision = await this.checkPermissionDetailed(from, resolvedPath, operation, sessionConstraint);
+    return decision.allowed ? decision.realPath : false;
+  }
+
+  _permissionDenialLogFields(decision) {
+    return {
+      denial_reason: decision?.reason || 'unknown',
+      canonical_path: decision?.realPath || '',
+      fs_error_code: decision?.fsErrorCode || '',
+      blocked_root: decision?.blockedRoot || '',
+      agent_home: HOME_DIR,
+      effective_uid: typeof process.getuid === 'function' ? process.getuid() : '',
+      effective_gid: typeof process.getgid === 'function' ? process.getgid() : '',
+      allowed_root_count: decision?.allowedRootCount ?? 0,
+      session_constrained: decision?.sessionConstrained === true,
+    };
   }
 
   async grantPath(from, filePath) {
@@ -354,12 +400,18 @@ class FileService {
       return;
     }
 
-    const safePath = await this.checkPermission(from, resolved, 'list', sessionConstraint);
-    if (!safePath) {
-      fileLog('WARN', 'file tree access denied', { from, request_id, path: dirPath });
+    const permission = await this.checkPermissionDetailed(from, resolved, 'list', sessionConstraint);
+    if (!permission.allowed) {
+      fileLog('WARN', 'file tree access denied', {
+        from,
+        request_id,
+        path: dirPath,
+        ...this._permissionDenialLogFields(permission),
+      });
       await this._reply(from, 'file_tree_response', { request_id, error: 'Access denied' });
       return;
     }
+    const safePath = permission.realPath;
     try {
       const stat = await this._fs.stat(safePath);
       if (!stat.isDirectory()) {
@@ -479,12 +531,18 @@ class FileService {
       return;
     }
 
-    const safePath = await this.checkPermission(from, resolved, 'read', sessionConstraint);
-    if (!safePath) {
-      fileLog('WARN', 'file read access denied', { from, request_id, path: filePath });
+    const permission = await this.checkPermissionDetailed(from, resolved, 'read', sessionConstraint);
+    if (!permission.allowed) {
+      fileLog('WARN', 'file read access denied', {
+        from,
+        request_id,
+        path: filePath,
+        ...this._permissionDenialLogFields(permission),
+      });
       await this._reply(from, 'file_read_response', { request_id, error: 'Access denied' });
       return;
     }
+    const safePath = permission.realPath;
     try {
       const stat = await this._fs.stat(safePath);
       if (!stat.isFile()) {
@@ -564,12 +622,18 @@ class FileService {
       return;
     }
 
-    const safePath = await this.checkPermission(from, resolved, 'download', sessionConstraint);
-    if (!safePath) {
-      fileLog('WARN', 'file download access denied', { from, request_id, path: filePath });
+    const permission = await this.checkPermissionDetailed(from, resolved, 'download', sessionConstraint);
+    if (!permission.allowed) {
+      fileLog('WARN', 'file download access denied', {
+        from,
+        request_id,
+        path: filePath,
+        ...this._permissionDenialLogFields(permission),
+      });
       await this._reply(from, 'file_download_response', { request_id, error: 'Access denied' });
       return;
     }
+    const safePath = permission.realPath;
 
     try {
       const stat = await this._fs.stat(safePath);
@@ -654,12 +718,19 @@ class FileService {
       return;
     }
 
-    const safePath = await this.checkPermission(from, resolved, 'mkdir', sessionConstraint);
-    if (!safePath) {
-      fileLog('WARN', 'file mkdir access denied', { from, request_id, path: parentPath, name });
+    const permission = await this.checkPermissionDetailed(from, resolved, 'mkdir', sessionConstraint);
+    if (!permission.allowed) {
+      fileLog('WARN', 'file mkdir access denied', {
+        from,
+        request_id,
+        path: parentPath,
+        name,
+        ...this._permissionDenialLogFields(permission),
+      });
       await this._reply(from, 'file_mkdir_response', { request_id, error: 'Access denied' });
       return;
     }
+    const safePath = permission.realPath;
 
     try {
       const fullPath = path.join(safePath, name);
@@ -703,12 +774,19 @@ class FileService {
       return;
     }
 
-    const safePath = await this.checkPermission(from, resolved, 'search', sessionConstraint);
-    if (!safePath) {
-      fileLog('WARN', 'file search access denied', { from, request_id, path: searchPath, pattern });
+    const permission = await this.checkPermissionDetailed(from, resolved, 'search', sessionConstraint);
+    if (!permission.allowed) {
+      fileLog('WARN', 'file search access denied', {
+        from,
+        request_id,
+        path: searchPath,
+        pattern,
+        ...this._permissionDenialLogFields(permission),
+      });
       await this._reply(from, 'file_search_response', { request_id, error: 'Access denied' });
       return;
     }
+    const safePath = permission.realPath;
     try {
       const results = await this._globSearch(safePath, pattern, 3, 0, [], null, {
         from,

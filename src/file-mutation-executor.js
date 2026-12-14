@@ -10,9 +10,14 @@ const {
   checkPathPermission,
   isSensitivePath,
 } = require('./file-service');
+const {
+  resolveMarkdownTarget,
+  resolveMarkdownWorkspace,
+} = require('./markdown-path-policy');
 const { workspaceID } = require('./workspace-discovery');
 
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_MARKDOWN_BYTES = 256 * 1024;
 const DEFAULT_ENTRY_LIMIT = 10000;
 const EXPIRATION_SKEW_MS = 5 * 60 * 1000;
 const RESPONSE_TYPE = Object.freeze({
@@ -27,6 +32,7 @@ const DETERMINISTIC_FAILURES = new Set([
   'FILE_CONTENT_CONFLICT',
   'FILE_CROSS_DEVICE_RENAME',
   'FILE_ENTRY_LIMIT',
+  'FILE_HARDLINK_DENIED',
   'FILE_NOT_FOUND',
   'FILE_NOT_REGULAR',
   'FILE_RECURSIVE_REQUIRED',
@@ -110,6 +116,21 @@ function observedIdentity(stat) {
   ].join(';').slice(0, 512);
 }
 
+function markdownIdentityToken(workspaceIDValue, relativePath, stat, contentSha256) {
+  return sha256(Buffer.from(JSON.stringify({
+    workspace_id: workspaceIDValue,
+    path: relativePath,
+    dev: String(stat.dev),
+    ino: String(stat.ino),
+    mode: String(stat.mode),
+    size: String(stat.size),
+    nlink: String(stat.nlink),
+    mtime_ms: String(stat.mtimeMs),
+    ctime_ms: String(stat.ctimeMs),
+    content_sha256: contentSha256,
+  }), 'utf8'));
+}
+
 function sameIdentity(left, right) {
   return left && right
     && left.dev === right.dev
@@ -163,6 +184,7 @@ class FileMutationExecutor {
     this.getSession = getSession;
     this.authorizeWorkspace = options.authorizeWorkspace || (async () => false);
     this.authorizeSensitive = options.authorizeSensitive || (async () => false);
+    this.homeDir = options.homeDir;
     this.maxEntries = Number.isInteger(options.maxEntries)
       ? options.maxEntries
       : DEFAULT_ENTRY_LIMIT;
@@ -398,23 +420,34 @@ class FileMutationExecutor {
       throw codedError('FILE_INVALID_REQUEST', 'request_id and trace_id are required');
     }
     const directWorkspace = request.mutation_v === 2;
-    const binding = directWorkspace
-      ? await this._resolveAuthorizedDirectWorkspace(request, sender)
-      : await this._resolveAuthorizedSession(request, sender);
-    const authorization = directWorkspace
+    const markdownWorkspace = request.mutation_v === 3;
+    const binding = markdownWorkspace
+      ? await this._resolveAuthorizedMarkdownWorkspace(request, sender)
+      : directWorkspace
+        ? await this._resolveAuthorizedDirectWorkspace(request, sender)
+        : await this._resolveAuthorizedSession(request, sender);
+    const authorization = markdownWorkspace
       ? {
+        actual_sender: sender,
+        agent_id: agentID,
+        scope: 'paired_workspace_markdown',
+        workspace_id: binding.workspaceID,
+        workspace_path: binding.workspacePath,
+      }
+      : directWorkspace
+        ? {
         actual_sender: sender,
         agent_id: agentID,
         scope: 'paired_workspace',
         workspace_id: binding.workspaceID,
         workspace_path: binding.workspacePath,
-      }
-      : {
+        }
+        : {
         actual_sender: sender,
         agent_id: agentID,
         session_id: binding.id,
         workspace_id: binding.workspaceID,
-      };
+        };
     const fingerprint = buildFileMutationFingerprint(
       this._fingerprintInput(request),
       authorization,
@@ -467,6 +500,19 @@ class FileMutationExecutor {
       workspace: canonicalWorkspace,
       sensitiveApprovals: new Set(),
     };
+  }
+
+  async authorizeTransferRequest(request, context) {
+    const sender = String(context?.actualSender || '');
+    const agentID = String(context?.agentID || '');
+    if (!sender || !this.isPairedClient(sender)
+      || !agentID || request.agent_id !== agentID) {
+      throw codedError('FILE_WORKSPACE_DENIED', 'Sender or Agent is not authorized');
+    }
+    if (request.mutation_v === 3) {
+      return this._resolveAuthorizedMarkdownWorkspace(request, sender);
+    }
+    return this._resolveAuthorizedSession(request, sender);
   }
 
   async _resolveAuthorizedSession(request, sender) {
@@ -532,6 +578,43 @@ class FileMutationExecutor {
     };
   }
 
+  async _resolveAuthorizedMarkdownWorkspace(request, sender) {
+    if (request.operation !== 'write'
+      || request.authorization_scope !== 'paired_workspace_markdown'
+      || request.session_id !== undefined
+      || request.encoding !== 'utf8'
+      || typeof request.workspace_path !== 'string'
+      || !path.isAbsolute(request.workspace_path)
+      || typeof request.workspace_id !== 'string'
+      || !request.workspace_id
+      || typeof request.path !== 'string'
+      || !request.path
+      || path.isAbsolute(request.path)
+      || path.normalize(request.path) !== request.path
+      || path.extname(request.path).toLowerCase() !== '.md') {
+      throw codedError('FILE_INVALID_REQUEST', 'Markdown workspace request is invalid');
+    }
+    const markdownWorkspace = await resolveMarkdownWorkspace({
+      workspacePath: request.workspace_path,
+      workspaceID: request.workspace_id,
+      homeDir: this.homeDir,
+      fsPromises: this.io,
+    });
+    const canonicalWorkspace = markdownWorkspace.canonical;
+    const authorized = await this.authorizeWorkspace({
+      sender,
+      workspacePath: canonicalWorkspace,
+      operation: 'markdown_write',
+    });
+    if (authorized !== true && authorized !== canonicalWorkspace) {
+      throw codedError('FILE_WORKSPACE_DENIED', 'Markdown workspace is not authorized');
+    }
+    return {
+      workspaceID: request.workspace_id,
+      workspacePath: canonicalWorkspace,
+    };
+  }
+
   _fingerprintInput(request) {
     const common = {
       operation: request.operation,
@@ -557,6 +640,14 @@ class FileMutationExecutor {
           total_bytes: request.total_bytes,
           content_sha256: request.content_sha256,
           expected_sha256: request.expected_sha256,
+          ...(request.mutation_v === 3
+            ? {
+              expected_file_identity: request.expected_file_identity,
+              transfer_id: request.transfer_id,
+              chunk_size: request.chunk_size,
+              chunk_count: request.chunk_count,
+            }
+            : {}),
         };
       case 'create_file':
         if (request.overwrite !== false || request.recursive !== undefined) {
@@ -795,6 +886,31 @@ class FileMutationExecutor {
 
   async _revalidateAuthorization(prepared) {
     const { context, authorization } = prepared;
+    if (authorization.scope === 'paired_workspace_markdown') {
+      if (!this.isPairedClient(authorization.actual_sender)
+        || context?.agentID !== authorization.agent_id) {
+        throw codedError(
+          'FILE_WORKSPACE_DENIED',
+          'Markdown workspace authorization changed',
+          { retryable: false, diskState: 'unchanged' }
+        );
+      }
+      const binding = await this._resolveAuthorizedMarkdownWorkspace({
+        ...prepared.request,
+        mutation_v: 3,
+        authorization_scope: 'paired_workspace_markdown',
+        workspace_id: authorization.workspace_id,
+        workspace_path: authorization.workspace_path,
+      }, authorization.actual_sender);
+      if (binding.workspacePath !== prepared.workspace) {
+        throw codedError(
+          'FILE_WORKSPACE_DENIED',
+          'Markdown workspace authorization changed',
+          { retryable: false, diskState: 'unchanged' }
+        );
+      }
+      return binding;
+    }
     if (authorization.scope === 'paired_workspace') {
       if (!this.isPairedClient(authorization.actual_sender)
         || context?.agentID !== authorization.agent_id) {
@@ -840,6 +956,9 @@ class FileMutationExecutor {
   }
 
   async _recoverIntent(prepared, operation) {
+    if (prepared.authorization.scope === 'paired_workspace_markdown') {
+      return this._recoverMarkdownIntent(prepared);
+    }
     const expired = Number(this.now())
       > Number(operation.operation_expires_at) + EXPIRATION_SKEW_MS;
     try {
@@ -881,6 +1000,94 @@ class FileMutationExecutor {
       false,
       'unknown'
     );
+  }
+
+  async _recoverMarkdownIntent(prepared) {
+    try {
+      await this._revalidateAuthorization(prepared);
+      const target = await this._existingPath(
+        prepared,
+        prepared.request.path,
+        'markdown_write_recovery'
+      );
+      if (!target.stat.isFile() || Number(target.stat.nlink) !== 1) {
+        return this._persistIntentRecovery(
+          prepared,
+          'FILE_CONTENT_CONFLICT',
+          'Markdown target identity changed during recovery',
+          'unknown'
+        );
+      }
+      const bytes = await this.io.readFile(target.canonical);
+      const currentHash = sha256(bytes);
+      if (currentHash === prepared.request.content_sha256) {
+        let recoveryHandle = null;
+        try {
+          recoveryHandle = await this.io.open(target.lexical, 'r');
+          await recoveryHandle.sync();
+        } finally {
+          await closeHandle(recoveryHandle);
+        }
+        await this._syncDirectory(path.dirname(target.lexical));
+        const post = await this._observeFile(target.lexical);
+        const witness = this._successWitness(prepared, {
+          operation: 'write',
+          path: prepared.request.path,
+          size: prepared.request.total_bytes,
+          sha256: prepared.request.content_sha256,
+          previous_sha256: prepared.request.expected_sha256,
+        }, { target: post }, {
+          file_fsync: 'ok',
+          parent_fsync: 'ok',
+        });
+        await this.stateStore.appendAppliedWitness(prepared.operationKey, witness);
+        await this.stateStore.appendReceipt(prepared.operationKey);
+        return this._terminalFromOperation(
+          this.stateStore.getOperation(prepared.operationKey),
+          true
+        );
+      }
+      const currentIdentity = markdownIdentityToken(
+        prepared.authorization.workspace_id,
+        prepared.request.path,
+        target.stat,
+        currentHash
+      );
+      if (currentHash === prepared.request.expected_sha256
+        && currentIdentity === prepared.request.expected_file_identity) {
+        return this._persistPremutationFailure(
+          prepared,
+          this._errorTerminal(
+            'FILE_MUTATION_NOT_APPLIED',
+            'Durable Markdown intent was proven not to have changed the file',
+            false,
+            'unchanged'
+          )
+        );
+      }
+      return this._persistIntentRecovery(
+        prepared,
+        'FILE_CONTENT_CONFLICT',
+        'Markdown content differs from both the old and saved snapshots',
+        'unknown'
+      );
+    } catch (error) {
+      if (['FILE_CONTENT_CONFLICT', 'FILE_HARDLINK_DENIED', 'FILE_NOT_FOUND',
+        'FILE_NOT_REGULAR', 'FILE_SYMLINK_DENIED', 'FILE_WORKSPACE_DENIED'].includes(error.code)) {
+        return this._persistIntentRecovery(
+          prepared,
+          'FILE_CONTENT_CONFLICT',
+          safeMessage(error, 'Markdown recovery found a conflict'),
+          'unknown'
+        );
+      }
+      return this._errorTerminal(
+        'FILE_MUTATION_RECOVERY_PENDING',
+        safeMessage(error, 'Markdown commit recovery is temporarily unavailable'),
+        true,
+        'unknown'
+      );
+    }
   }
 
   async _persistIntentRecovery(prepared, code, message, diskState) {
@@ -925,7 +1132,9 @@ class FileMutationExecutor {
           continue;
         }
         const authorization = operation.fingerprint?.authorization || {};
-        const session = authorization.scope === 'paired_workspace'
+        const directAuthorization = authorization.scope === 'paired_workspace'
+          || authorization.scope === 'paired_workspace_markdown';
+        const session = directAuthorization
           ? null
           : await this.getSession(authorization.session_id);
         const prepared = {
@@ -941,7 +1150,7 @@ class FileMutationExecutor {
             object: clone(operation.fingerprint),
             sha256: operation.fingerprint_sha256,
           },
-          workspace: authorization.scope === 'paired_workspace'
+          workspace: directAuthorization
             ? String(authorization.workspace_path || '')
             : (session?.workspacePath || ''),
         };
@@ -1090,13 +1299,34 @@ class FileMutationExecutor {
     if (!target.stat.isFile()) {
       return this._failedPreflight('FILE_NOT_REGULAR', 'Write target is not a regular file');
     }
+    if (prepared.authorization.scope === 'paired_workspace_markdown'
+      && Number(target.stat.nlink) !== 1) {
+      return this._failedPreflight(
+        'FILE_HARDLINK_DENIED',
+        'Markdown hard links are not supported'
+      );
+    }
     const bytes = await this.io.readFile(target.canonical);
-    if (bytes.length > MAX_FILE_BYTES) {
-      return this._failedPreflight('FILE_SIZE_LIMIT', 'Write target exceeds 2 MiB');
+    const maxBytes = prepared.authorization.scope === 'paired_workspace_markdown'
+      ? MAX_MARKDOWN_BYTES
+      : MAX_FILE_BYTES;
+    if (bytes.length > maxBytes || content.length > maxBytes) {
+      return this._failedPreflight('FILE_SIZE_LIMIT', `Write target exceeds ${maxBytes} bytes`);
     }
     const currentHash = sha256(bytes);
     if (currentHash !== prepared.request.expected_sha256) {
       return this._failedPreflight('FILE_CONTENT_CONFLICT', 'File content changed');
+    }
+    if (prepared.authorization.scope === 'paired_workspace_markdown') {
+      const currentIdentity = markdownIdentityToken(
+        prepared.authorization.workspace_id,
+        prepared.request.path,
+        target.stat,
+        currentHash
+      );
+      if (currentIdentity !== prepared.request.expected_file_identity) {
+        return this._failedPreflight('FILE_CONTENT_CONFLICT', 'Markdown file identity changed');
+      }
     }
     return {
       target,
@@ -1113,13 +1343,34 @@ class FileMutationExecutor {
     if (!target.stat.isFile()) {
       return this._failedPreflight('FILE_NOT_REGULAR', 'Write target is not a regular file');
     }
+    if (prepared.authorization.scope === 'paired_workspace_markdown'
+      && Number(target.stat.nlink) !== 1) {
+      return this._failedPreflight(
+        'FILE_HARDLINK_DENIED',
+        'Markdown hard links are not supported'
+      );
+    }
     const bytes = await this.io.readFile(target.canonical);
-    if (bytes.length > MAX_FILE_BYTES) {
-      return this._failedPreflight('FILE_SIZE_LIMIT', 'Write target exceeds 2 MiB');
+    const maxBytes = prepared.authorization.scope === 'paired_workspace_markdown'
+      ? MAX_MARKDOWN_BYTES
+      : MAX_FILE_BYTES;
+    if (bytes.length > maxBytes || prepared.request.total_bytes > maxBytes) {
+      return this._failedPreflight('FILE_SIZE_LIMIT', `Write target exceeds ${maxBytes} bytes`);
     }
     const currentHash = sha256(bytes);
     if (currentHash !== prepared.request.expected_sha256) {
       return this._failedPreflight('FILE_CONTENT_CONFLICT', 'File content changed');
+    }
+    if (prepared.authorization.scope === 'paired_workspace_markdown') {
+      const currentIdentity = markdownIdentityToken(
+        prepared.authorization.workspace_id,
+        prepared.request.path,
+        target.stat,
+        currentHash
+      );
+      if (currentIdentity !== prepared.request.expected_file_identity) {
+        return this._failedPreflight('FILE_CONTENT_CONFLICT', 'Markdown file identity changed');
+      }
     }
     return {
       target,
@@ -1315,6 +1566,10 @@ class FileMutationExecutor {
   }
 
   async _authorize(prepared, candidate, operation) {
+    if (prepared.authorization.scope === 'paired_workspace_markdown'
+      && isSensitivePath(candidate)) {
+      throw codedError('FILE_WORKSPACE_DENIED', 'Sensitive Markdown paths are not authorized');
+    }
     const permission = await checkPathPermission(
       candidate,
       [],
@@ -1379,6 +1634,16 @@ class FileMutationExecutor {
   }
 
   async _existingPath(prepared, requested, operation) {
+    if (prepared.authorization.scope === 'paired_workspace_markdown') {
+      return resolveMarkdownTarget({
+        workspace: {
+          canonical: prepared.workspace,
+          workspaceID: prepared.authorization.workspace_id,
+        },
+        relativePath: requested,
+        fsPromises: this.io,
+      });
+    }
     const lexical = this._relativePath(prepared.workspace, requested);
     await this._assertLexicalParents(prepared.workspace, lexical);
     let lexicalStat;
@@ -1537,13 +1802,30 @@ class FileMutationExecutor {
   }
 
   async _mutateWrite(prepared, preflight) {
-    await this._recheckExisting(prepared, preflight.target, 'write');
+    let currentStat = await this._recheckExisting(prepared, preflight.target, 'write');
     const current = await this.io.readFile(preflight.target.canonical);
     if (sha256(current) !== preflight.currentHash) {
       return {
         premutationFailure: this._errorTerminal(
           'FILE_CONTENT_CONFLICT',
           'File content changed before mutation',
+          false,
+          'unchanged'
+        ),
+      };
+    }
+    if (prepared.authorization.scope === 'paired_workspace_markdown'
+      && (Number(currentStat.nlink) !== 1
+        || markdownIdentityToken(
+          prepared.authorization.workspace_id,
+          prepared.request.path,
+          currentStat,
+          preflight.currentHash
+        ) !== prepared.request.expected_file_identity)) {
+      return {
+        premutationFailure: this._errorTerminal(
+          'FILE_CONTENT_CONFLICT',
+          'Markdown file identity changed before mutation',
           false,
           'unchanged'
         ),
@@ -1563,7 +1845,25 @@ class FileMutationExecutor {
       await handle.sync();
       await closeHandle(handle);
       handle = null;
-      await this._recheckExisting(prepared, preflight.target, 'write');
+      currentStat = await this._recheckExisting(prepared, preflight.target, 'write');
+      if (prepared.authorization.scope === 'paired_workspace_markdown') {
+        const beforeRename = await this.io.readFile(preflight.target.canonical);
+        const beforeRenameHash = sha256(beforeRename);
+        if (Number(currentStat.nlink) !== 1
+          || beforeRenameHash !== prepared.request.expected_sha256
+          || markdownIdentityToken(
+            prepared.authorization.workspace_id,
+            prepared.request.path,
+            currentStat,
+            beforeRenameHash
+          ) !== prepared.request.expected_file_identity) {
+          throw codedError(
+            'FILE_CONTENT_CONFLICT',
+            'Markdown content changed before atomic replacement',
+            { diskState: 'unchanged' }
+          );
+        }
+      }
       await this.io.rename(temporary, preflight.target.lexical);
       renamed = true;
       await this._syncDirectory(parent);
@@ -1584,6 +1884,16 @@ class FileMutationExecutor {
           file_fsync: 'ok',
           parent_fsync: 'failed',
         });
+      }
+      if (error.code === 'FILE_CONTENT_CONFLICT') {
+        return {
+          premutationFailure: this._errorTerminal(
+            'FILE_CONTENT_CONFLICT',
+            safeMessage(error, 'Markdown content changed before mutation'),
+            false,
+            'unchanged'
+          ),
+        };
       }
       throw error;
     }
@@ -2153,7 +2463,7 @@ class FileMutationExecutor {
   }
 
   _renderTerminal(request, prepared, terminal, replayed) {
-    const mutationVersion = request?.mutation_v === 2 ? 2 : 1;
+    const mutationVersion = [2, 3].includes(request?.mutation_v) ? request.mutation_v : 1;
     return {
       response_type: terminal?.response_type || RESPONSE_TYPE[request?.operation],
       request_id: request?.request_id || '',

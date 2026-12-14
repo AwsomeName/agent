@@ -3,7 +3,7 @@ const { createMessageGuard, parseRequestTimestamp, dedupeKey } = require('../src
 describe('message guard', () => {
   test('parses timestamp embedded in request ids', () => {
     expect(parseRequestTimestamp('msg-1783306354157-8796AD')).toBe(1783306354157);
-    expect(parseRequestTimestamp('ft-agent_4a639cb888a15d75-1783074648302')).toBe(1783074648302);
+    expect(parseRequestTimestamp('ft-agent_0000000000000001-1783074648302')).toBe(1783074648302);
     expect(parseRequestTimestamp('no-ts')).toBeNull();
   });
 

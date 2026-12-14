@@ -62,6 +62,14 @@ async function runFixture({ events, cwd, workspaceRestricted = false, images = [
   const im = createMockIM();
   const sdkQuery = createSdkQuery(events, hooks);
   const bridge = new ClaudeSdkBridge(im, { sdkQuery });
+  im.sendCustomMessage.mockImplementation(async (to, ccType, payload) => {
+    im.messages.push({ to, ccType, payload });
+    if (ccType === 'agent_tool' && payload.requires_approval === true) {
+      await bridge.resolveToolApproval(
+        payload.tool_use_id, true, 'user1', payload.session_id
+      );
+    }
+  });
   await bridge.handleUserText('user1', 'fixture prompt', 'sess-fixture', {
     cwd,
     imagePaths: images,
@@ -350,16 +358,21 @@ describe('ClaudeSdkBridge App-facing fixture replay', () => {
 
     expect(sdkQuery).toHaveBeenCalledTimes(1);
     const toolMessages = im.messages.filter(m => m.ccType === 'agent_tool');
-    expect(toolMessages).toHaveLength(2);
+    expect(toolMessages).toHaveLength(3);
     expect(toolMessages[0].payload).toEqual(expect.objectContaining({
-      tool_use_id: toolUseID,
+      tool_use_id: expect.stringMatching(/^[0-9a-f-]{36}$/i),
       tool: 'Write',
       state: 'executing',
       input: expect.objectContaining({ file_path: 'nested/result.md' }),
       resolved_paths: [absolutePath],
     }));
     expect(toolMessages[1].payload).toEqual(expect.objectContaining({
-      tool_use_id: toolUseID,
+      tool_use_id: toolMessages[0].payload.tool_use_id,
+      state: 'pending',
+      requires_approval: true,
+    }));
+    expect(toolMessages[2].payload).toEqual(expect.objectContaining({
+      tool_use_id: toolMessages[0].payload.tool_use_id,
       state: 'completed',
       output: 'File created successfully at: nested/result.md',
     }));

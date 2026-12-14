@@ -513,6 +513,10 @@ async function handleUserTextMessage({
         claudeSessionId: liveRuntimeSessionID,
         workspaceRestricted: executionSession?.workspaceRestricted === true,
         ...extraOptions,
+        usageMetadata: {
+          task_id: data.usage_metadata?.task_id,
+          task_category: data.usage_metadata?.task_category,
+        },
         imagePaths,
       });
       Promise.resolve(bridgeCompletion).then(

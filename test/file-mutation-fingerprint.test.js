@@ -181,11 +181,11 @@ describe('file mutation fingerprint_v2 paired workspace operations', () => {
       actual_sender: 'classic-client-001',
       agent_id: 'agent-im-id',
       scope: 'paired_workspace',
-      workspace_id: 'ws_28d13c2f2a8d9302aa40',
-      workspace_path: '/home/lc/ai_completion',
+      workspace_id: 'ws_a3934bfb9f30c6bb5796',
+      workspace_path: '/home/test/workspace',
     });
-    expect(result.canonical).toBe('{"authorization":{"actual_sender":"classic-client-001","agent_id":"agent-im-id","scope":"paired_workspace","workspace_id":"ws_28d13c2f2a8d9302aa40","workspace_path":"/home/lc/ai_completion"},"content_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","encoding":"utf8","fingerprint_v":2,"kind":"file","operation":"create_file","operation_created_at":1774347609973,"operation_expires_at":1774434009973,"operation_id":"019d1f5b-e775-7fe2-8588-54f70ea92ff1","overwrite":false,"path":"new-file.txt","recursive":false,"total_bytes":0}');
-    expect(result.sha256).toBe('8fc29a6dae6406def3f0534c75cca3fa1b304150823967eafe64d0eda19d6d23');
+    expect(result.canonical).toBe('{"authorization":{"actual_sender":"classic-client-001","agent_id":"agent-im-id","scope":"paired_workspace","workspace_id":"ws_a3934bfb9f30c6bb5796","workspace_path":"/home/test/workspace"},"content_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","encoding":"utf8","fingerprint_v":2,"kind":"file","operation":"create_file","operation_created_at":1774347609973,"operation_expires_at":1774434009973,"operation_id":"019d1f5b-e775-7fe2-8588-54f70ea92ff1","overwrite":false,"path":"new-file.txt","recursive":false,"total_bytes":0}');
+    expect(result.sha256).toBe('36433fb6a8ad5f2331a08cabf14cbea8669b9f133d229b6f6cb76e9e7c878716');
   });
 
   test('matches a direct same-directory rename without a Session', () => {

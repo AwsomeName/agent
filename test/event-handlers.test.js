@@ -81,11 +81,11 @@ describe('ClaudeBridge - _handleEvent', () => {
     const toolMsg = im.messages.find(m => m.ccType === 'agent_tool');
     expect(toolMsg).toBeDefined();
     expect(toolMsg.payload.tool).toBe('Read');
-    expect(toolMsg.payload.tool_use_id).toBe('tool-001');
+    expect(toolMsg.payload.tool_use_id).toMatch(/^[0-9a-f-]{36}$/i);
     expect(toolMsg.payload.state).toBe('executing');
   });
 
-  test('assistant event with tool_use marks pending for sensitive tool', async () => {
+  test('assistant tool status does not manufacture an approval request', async () => {
     bridge._activeProcesses.set(msgID, { proc: {}, cwd: '/tmp', usePermissionControl: false });
 
     await bridge._handleEvent(
@@ -105,12 +105,9 @@ describe('ClaudeBridge - _handleEvent', () => {
 
     const toolMsg = im.messages.find(m => m.ccType === 'agent_tool');
     expect(toolMsg).toBeDefined();
-    expect(toolMsg.payload.state).toBe('pending');
-    expect(toolMsg.payload.requires_approval).toBe(true);
-
-    expect(bridge._pendingToolApprovals.has(
-      bridge._controlKey(sessionID, 'tool-002')
-    )).toBe(true);
+    expect(toolMsg.payload.state).toBe('executing');
+    expect(toolMsg.payload.requires_approval).toBeUndefined();
+    expect(bridge._pendingPermissionRequests.size).toBe(0);
   });
 
   test('assistant event with AskUserQuestion sends user_question', async () => {
@@ -150,10 +147,17 @@ describe('ClaudeBridge - _handleEvent', () => {
   });
 
   test('user event with tool_result sends agent_tool completed', async () => {
+    const toolMeta = new Map();
+    toolMeta.set('tool-done-001', {
+      toolName: 'Bash',
+      input: { command: 'unzip -p file.zip index.js | head -50' },
+      inputSummary: 'unzip -p file.zip index.js | head -50',
+    });
     bridge._activeProcesses.set(msgID, {
       proc: {},
       cwd: '/tmp',
       usePermissionControl: false,
+      toolMeta,
       lastTool: {
         id: 'tool-done-001',
         name: 'Bash',
@@ -162,12 +166,6 @@ describe('ClaudeBridge - _handleEvent', () => {
         at: Date.now() - 1000,
       },
     });
-    bridge._toolMeta.set('tool-done-001', {
-      toolName: 'Bash',
-      input: { command: 'unzip -p file.zip index.js | head -50' },
-      inputSummary: 'unzip -p file.zip index.js | head -50',
-    });
-
     await bridge._handleEvent(
       {
         type: 'user',
@@ -185,18 +183,18 @@ describe('ClaudeBridge - _handleEvent', () => {
 
     const toolMsg = im.messages.find(m => m.ccType === 'agent_tool');
     expect(toolMsg).toBeDefined();
-    expect(toolMsg.payload.tool_use_id).toBe('tool-done-001');
+    expect(toolMsg.payload.tool_use_id).toMatch(/^[0-9a-f-]{36}$/i);
     expect(toolMsg.payload.state).toBe('completed');
     expect(toolMsg.payload.output).toBe('file contents here');
     const active = bridge._activeProcesses.get(msgID);
     expect(active.lastTool).toMatchObject({
-      id: 'tool-done-001',
+      id: toolMsg.payload.tool_use_id,
       name: 'Bash',
       state: 'completed',
       inputSummary: 'unzip -p file.zip index.js | head -50',
     });
     expect(active.lastToolResult).toMatchObject({
-      id: 'tool-done-001',
+      id: toolMsg.payload.tool_use_id,
       isError: false,
     });
   });
@@ -625,7 +623,7 @@ describe('ClaudeBridge - permission control mode', () => {
     streamBuffer = createMockStreamBuffer();
   });
 
-  test('tool_use in control mode waits for permission request before showing sensitive tools', async () => {
+  test('tool_use status and Runtime permission request update the same App card', async () => {
     const proc = { stdin: { writable: true, write: jest.fn() } };
     bridge._activeProcesses.set('msg-ctl', {
       proc,
@@ -649,13 +647,15 @@ describe('ClaudeBridge - permission control mode', () => {
       'user1', 'msg-ctl', streamBuffer, 'sess-1', '/tmp', false, { defaultMode: PERMISSION_MODES.CONFIRM_EVERY }
     );
 
-    expect(im.messages.find(m => m.ccType === 'agent_tool')).toBeUndefined();
+    const executing = im.messages.find(m => m.ccType === 'agent_tool');
+    expect(executing.payload.state).toBe('executing');
 
     await bridge._handlePermissionRequest(
       {
         request: {
           request_id: 'perm-001',
           tool_name: 'Bash',
+          tool_use_id: 'tool-ctl-001',
           tool_input: { command: 'chmod 644 secret.txt' },
         },
       },
@@ -667,11 +667,11 @@ describe('ClaudeBridge - permission control mode', () => {
       { defaultMode: PERMISSION_MODES.CONFIRM_EVERY }
     );
 
-    const toolMsg = im.messages.find(m => m.ccType === 'agent_tool');
+    const toolMsg = im.messages.find(m => m.ccType === 'agent_tool' && m.payload.requires_approval === true);
     expect(toolMsg).toBeDefined();
     expect(toolMsg.payload.state).toBe('pending');
     expect(toolMsg.payload.requires_approval).toBe(true);
-    expect(toolMsg.payload.tool_use_id).toBe('tool-ctl-001');
+    expect(toolMsg.payload.tool_use_id).toBe(executing.payload.tool_use_id);
     expect(proc.stdin.write).not.toHaveBeenCalled();
   });
 
@@ -685,7 +685,7 @@ describe('ClaudeBridge - permission control mode', () => {
     };
     bridge._activeProcesses.set('msg-readonly-bash', {
       proc,
-      cwd: '/home/lc/ai-human',
+      cwd: '/home/test/project',
       usePermissionControl: true,
       requestID: 'req-readonly-bash',
     });
@@ -697,8 +697,9 @@ describe('ClaudeBridge - permission control mode', () => {
         request: {
           subtype: 'can_use_tool',
           tool_name: 'Bash',
+          tool_use_id: 'tool-readonly-bash',
           input: {
-            command: "find /home/lc/ai-human/characters/ -type d ! -perm 755 -exec stat -c '%a %n' {} \\;",
+            command: "find /home/test/project/characters/ -type d ! -perm 755 -exec stat -c '%a %n' {} \\;",
           },
         },
       },
@@ -708,7 +709,7 @@ describe('ClaudeBridge - permission control mode', () => {
       'sess-1',
       null,
       null,
-      '/home/lc/ai-human',
+      '/home/test/project',
       false,
       { defaultMode: PERMISSION_MODES.CONFIRM_EVERY }
     );
@@ -718,13 +719,11 @@ describe('ClaudeBridge - permission control mode', () => {
     expect(toolMsg.payload).toMatchObject({
       request_id: 'req-readonly-bash',
       tool: 'Bash',
-      tool_use_id: 'ctrl-readonly-bash',
+      tool_use_id: expect.stringMatching(/^[0-9a-f-]{36}$/i),
       state: 'pending',
       requires_approval: true,
-      tool_category: 'file_read',
-      risk_level: 'low',
     });
-    expect(toolMsg.payload.expires_at).toEqual(expect.any(Number));
+    expect(toolMsg.payload).not.toHaveProperty('expires_at');
     expect(writes).toHaveLength(0);
   });
 
@@ -738,7 +737,7 @@ describe('ClaudeBridge - permission control mode', () => {
     };
     bridge._activeProcesses.set('msg-websearch', {
       proc,
-      cwd: '/home/lc/ai-human',
+      cwd: '/home/test/project',
       usePermissionControl: true,
       requestID: 'req-websearch',
     });
@@ -750,6 +749,7 @@ describe('ClaudeBridge - permission control mode', () => {
         request: {
           subtype: 'can_use_tool',
           tool_name: 'WebSearch',
+          tool_use_id: 'tool-websearch',
           input: { query: 'Cao Cao portrait high resolution' },
         },
       },
@@ -759,7 +759,7 @@ describe('ClaudeBridge - permission control mode', () => {
       'sess-1',
       null,
       null,
-      '/home/lc/ai-human',
+      '/home/test/project',
       false,
       { defaultMode: PERMISSION_MODES.CONFIRM_EVERY }
     );
@@ -769,17 +769,15 @@ describe('ClaudeBridge - permission control mode', () => {
     expect(toolMsg.payload).toMatchObject({
       request_id: 'req-websearch',
       tool: 'WebSearch',
-      tool_use_id: 'ctrl-websearch',
+      tool_use_id: expect.stringMatching(/^[0-9a-f-]{36}$/i),
       state: 'pending',
       requires_approval: true,
-      tool_category: 'file_read',
-      risk_level: 'low',
     });
-    expect(toolMsg.payload.expires_at).toEqual(expect.any(Number));
+    expect(toolMsg.payload).not.toHaveProperty('expires_at');
     expect(writes).toHaveLength(0);
   });
 
-  test('internal auto-read permissions allow WebSearch control requests', async () => {
+  test('auto-read does not override a WebSearch request made by Runtime', async () => {
     const writes = [];
     const proc = {
       stdin: {
@@ -789,7 +787,7 @@ describe('ClaudeBridge - permission control mode', () => {
     };
     bridge._activeProcesses.set('msg-websearch-auto', {
       proc,
-      cwd: '/home/lc/ai-human',
+      cwd: '/home/test/project',
       usePermissionControl: true,
       requestID: 'req-websearch-auto',
     });
@@ -801,6 +799,7 @@ describe('ClaudeBridge - permission control mode', () => {
         request: {
           subtype: 'can_use_tool',
           tool_name: 'WebSearch',
+          tool_use_id: 'tool-websearch-auto',
           input: { query: 'Cao Cao portrait high resolution' },
         },
       },
@@ -810,20 +809,14 @@ describe('ClaudeBridge - permission control mode', () => {
       'sess-1',
       null,
       null,
-      '/home/lc/ai-human',
+      '/home/test/project',
       false,
       { defaultMode: PERMISSION_MODES.AUTO_READ }
     );
 
-    expect(writes).toHaveLength(1);
-    expect(writes[0]).toMatchObject({
-      type: 'control_response',
-      response: {
-        request_id: 'ctrl-websearch-auto',
-        response: { behavior: 'allow', updatedInput: {} },
-      },
-    });
-    expect(im.messages.find(m => m.ccType === 'agent_tool')).toBeUndefined();
+    expect(writes).toHaveLength(0);
+    expect(im.messages.find(m => m.ccType === 'agent_tool')?.payload)
+      .toMatchObject({ state: 'pending', requires_approval: true });
   });
 
   test('internal auto-read permissions still require approval for unknown control tools', async () => {
@@ -836,7 +829,7 @@ describe('ClaudeBridge - permission control mode', () => {
     };
     bridge._activeProcesses.set('msg-unknown-auto', {
       proc,
-      cwd: '/home/lc/ai-human',
+      cwd: '/home/test/project',
       usePermissionControl: true,
       requestID: 'req-unknown-auto',
     });
@@ -848,6 +841,7 @@ describe('ClaudeBridge - permission control mode', () => {
         request: {
           subtype: 'can_use_tool',
           tool_name: 'UnknownTool',
+          tool_use_id: 'tool-unknown-auto',
           input: { value: 'opaque' },
         },
       },
@@ -857,7 +851,7 @@ describe('ClaudeBridge - permission control mode', () => {
       'sess-1',
       null,
       null,
-      '/home/lc/ai-human',
+      '/home/test/project',
       false,
       { defaultMode: PERMISSION_MODES.AUTO_READ }
     );
@@ -867,16 +861,14 @@ describe('ClaudeBridge - permission control mode', () => {
     expect(toolMsg.payload).toMatchObject({
       request_id: 'req-unknown-auto',
       tool: 'UnknownTool',
-      tool_use_id: 'ctrl-unknown-auto',
+      tool_use_id: expect.stringMatching(/^[0-9a-f-]{36}$/i),
       state: 'pending',
       requires_approval: true,
-      tool_category: 'code_exec',
-      risk_level: 'medium',
     });
     expect(writes).toHaveLength(0);
   });
 
-  test('internal auto-read permissions allow read-only Bash control requests', async () => {
+  test('auto-read does not parse a Bash request as read-only', async () => {
     const writes = [];
     const proc = {
       stdin: {
@@ -886,7 +878,7 @@ describe('ClaudeBridge - permission control mode', () => {
     };
     bridge._activeProcesses.set('msg-readonly-bash-auto', {
       proc,
-      cwd: '/home/lc/ai-human',
+      cwd: '/home/test/project',
       usePermissionControl: true,
       requestID: 'req-readonly-bash-auto',
     });
@@ -898,8 +890,9 @@ describe('ClaudeBridge - permission control mode', () => {
         request: {
           subtype: 'can_use_tool',
           tool_name: 'Bash',
+          tool_use_id: 'tool-readonly-bash-auto',
           input: {
-            command: "find /home/lc/ai-human/characters/ -type d ! -perm 755 -exec stat -c '%a %n' {} \\;",
+            command: "find /home/test/project/characters/ -type d ! -perm 755 -exec stat -c '%a %n' {} \\;",
           },
         },
       },
@@ -909,20 +902,14 @@ describe('ClaudeBridge - permission control mode', () => {
       'sess-1',
       null,
       null,
-      '/home/lc/ai-human',
+      '/home/test/project',
       false,
       { defaultMode: PERMISSION_MODES.AUTO_READ }
     );
 
-    expect(writes).toHaveLength(1);
-    expect(writes[0]).toMatchObject({
-      type: 'control_response',
-      response: {
-        request_id: 'ctrl-readonly-bash-auto',
-        response: { behavior: 'allow', updatedInput: {} },
-      },
-    });
-    expect(im.messages.find(m => m.ccType === 'agent_tool')).toBeUndefined();
+    expect(writes).toHaveLength(0);
+    expect(im.messages.find(m => m.ccType === 'agent_tool')?.payload)
+      .toMatchObject({ state: 'pending', requires_approval: true });
   });
 
   test('explicit confirm mode still requires approval for write Bash control requests', async () => {
@@ -935,7 +922,7 @@ describe('ClaudeBridge - permission control mode', () => {
     };
     bridge._activeProcesses.set('msg-write-bash', {
       proc,
-      cwd: '/home/lc/ai-human',
+      cwd: '/home/test/project',
       usePermissionControl: true,
       requestID: 'req-write-bash',
     });
@@ -948,7 +935,7 @@ describe('ClaudeBridge - permission control mode', () => {
             type: 'tool_use',
             id: 'tool-write-bash',
             name: 'Bash',
-            input: { command: 'chmod 664 /home/lc/ai-human/file.md' },
+            input: { command: 'chmod 664 /home/test/project/file.md' },
           }],
         },
       },
@@ -958,7 +945,7 @@ describe('ClaudeBridge - permission control mode', () => {
       'sess-1',
       null,
       null,
-      '/home/lc/ai-human',
+      '/home/test/project',
       false,
       { defaultMode: PERMISSION_MODES.CONFIRM_EVERY }
     );
@@ -970,7 +957,8 @@ describe('ClaudeBridge - permission control mode', () => {
         request: {
           subtype: 'can_use_tool',
           tool_name: 'Bash',
-          input: { command: 'chmod 664 /home/lc/ai-human/file.md' },
+          tool_use_id: 'tool-write-bash',
+          input: { command: 'chmod 664 /home/test/project/file.md' },
         },
       },
       'user1',
@@ -979,27 +967,26 @@ describe('ClaudeBridge - permission control mode', () => {
       'sess-1',
       null,
       null,
-      '/home/lc/ai-human',
+      '/home/test/project',
       false,
       { defaultMode: PERMISSION_MODES.CONFIRM_EVERY }
     );
 
-    const toolMsg = im.messages.find(m => m.ccType === 'agent_tool');
+    const executing = im.messages.find(m => m.ccType === 'agent_tool' && m.payload.state === 'executing');
+    const toolMsg = im.messages.find(m => m.ccType === 'agent_tool' && m.payload.requires_approval === true);
     expect(toolMsg).toBeDefined();
     expect(toolMsg.payload).toMatchObject({
       request_id: 'req-write-bash',
       tool: 'Bash',
-      tool_use_id: 'tool-write-bash',
+      tool_use_id: executing.payload.tool_use_id,
       state: 'pending',
       requires_approval: true,
-      tool_category: 'file_edit',
-      risk_level: 'medium',
     });
-    expect(toolMsg.payload.expires_at).toEqual(expect.any(Number));
+    expect(toolMsg.payload).not.toHaveProperty('expires_at');
     expect(writes).toHaveLength(0);
   });
 
-  test('missing permissions default to auto_all for write Bash control requests', async () => {
+  test('missing permissions defer a Runtime request to the App', async () => {
     const writes = [];
     const proc = {
       stdin: {
@@ -1009,7 +996,7 @@ describe('ClaudeBridge - permission control mode', () => {
     };
     bridge._activeProcesses.set('msg-ctrl-null-auto', {
       proc,
-      cwd: '/home/lc/ai-human',
+      cwd: '/home/test/project',
       usePermissionControl: true,
       requestID: 'req-ctrl-null-auto',
     });
@@ -1021,7 +1008,8 @@ describe('ClaudeBridge - permission control mode', () => {
         request: {
           subtype: 'can_use_tool',
           tool_name: 'Bash',
-          input: { command: 'chmod 664 /home/lc/ai-human/file.md' },
+          tool_use_id: 'tool-null-auto',
+          input: { command: 'chmod 664 /home/test/project/file.md' },
         },
       },
       'user1',
@@ -1030,23 +1018,17 @@ describe('ClaudeBridge - permission control mode', () => {
       'sess-1',
       null,
       null,
-      '/home/lc/ai-human',
+      '/home/test/project',
       false,
       null
     );
 
-    expect(writes).toHaveLength(1);
-    expect(writes[0]).toMatchObject({
-      type: 'control_response',
-      response: {
-        request_id: 'ctrl-null-auto',
-        response: { behavior: 'allow', updatedInput: {} },
-      },
-    });
-    expect(im.messages.find(m => m.ccType === 'agent_tool')).toBeUndefined();
+    expect(writes).toHaveLength(0);
+    expect(im.messages.find(m => m.ccType === 'agent_tool')?.payload)
+      .toMatchObject({ state: 'pending', requires_approval: true });
   });
 
-  test('control_request can_use_tool auto-all writes allow control_response', async () => {
+  test('an unexpected Runtime request under auto-all is still forwarded', async () => {
     const writes = [];
     const proc = {
       stdin: {
@@ -1068,6 +1050,7 @@ describe('ClaudeBridge - permission control mode', () => {
         request: {
           subtype: 'can_use_tool',
           tool_name: 'Bash',
+          tool_use_id: 'tool-bash-auto',
           input: { command: 'pwd' },
         },
       },
@@ -1082,15 +1065,9 @@ describe('ClaudeBridge - permission control mode', () => {
       { defaultMode: PERMISSION_MODES.AUTO_ALL }
     );
 
-    expect(writes).toHaveLength(1);
-    expect(writes[0]).toMatchObject({
-      type: 'control_response',
-      response: {
-        request_id: 'ctrl-bash-auto',
-        response: { behavior: 'allow', updatedInput: {} },
-      },
-    });
-    expect(im.messages.find(m => m.ccType === 'agent_tool')).toBeUndefined();
+    expect(writes).toHaveLength(0);
+    expect(im.messages.find(m => m.ccType === 'agent_tool')?.payload)
+      .toMatchObject({ state: 'pending', requires_approval: true });
   });
 
   test('control_request can_use_tool pending maps to assistant tool_use id', async () => {
@@ -1131,7 +1108,8 @@ describe('ClaudeBridge - permission control mode', () => {
       { defaultMode: PERMISSION_MODES.CONFIRM_EVERY }
     );
 
-    expect(im.messages.find(m => m.ccType === 'agent_tool')).toBeUndefined();
+    const executing = im.messages.find(m => m.ccType === 'agent_tool');
+    expect(executing.payload.state).toBe('executing');
 
     await bridge._handleEvent(
       {
@@ -1140,6 +1118,7 @@ describe('ClaudeBridge - permission control mode', () => {
         request: {
           subtype: 'can_use_tool',
           tool_name: 'Bash',
+          tool_use_id: 'tool-real-001',
           input: { command: 'cat README.md' },
         },
       },
@@ -1154,22 +1133,20 @@ describe('ClaudeBridge - permission control mode', () => {
       { defaultMode: PERMISSION_MODES.CONFIRM_EVERY }
     );
 
-    const toolMsg = im.messages.find(m => m.ccType === 'agent_tool');
+    const toolMsg = im.messages.find(m => m.ccType === 'agent_tool' && m.payload.requires_approval === true);
     expect(toolMsg).toBeDefined();
     expect(toolMsg.payload).toMatchObject({
       request_id: 'req-ctrl-pending',
       tool: 'Bash',
       input: { command: 'cat README.md' },
-      tool_use_id: 'tool-real-001',
+      tool_use_id: executing.payload.tool_use_id,
       state: 'pending',
       requires_approval: true,
-      tool_category: 'file_read',
-      risk_level: 'low',
     });
-    expect(toolMsg.payload.expires_at).toEqual(expect.any(Number));
+    expect(toolMsg.payload).not.toHaveProperty('expires_at');
     expect(writes).toHaveLength(0);
     expect(bridge._pendingPermissionRequests.has(
-      bridge._controlKey('sess-1', 'tool-real-001')
+      bridge._controlKey('sess-1', executing.payload.tool_use_id)
     )).toBe(true);
   });
 
@@ -1272,7 +1249,7 @@ describe('ClaudeBridge - permission control mode', () => {
     expect(proc.stdin.write).not.toHaveBeenCalled();
   });
 
-  test('tool_use in bypass mode with sensitive tool sends pending', async () => {
+  test('tool_use in bypass mode only reports Runtime execution status', async () => {
     bridge._activeProcesses.set('msg-bypass', { proc: {}, cwd: '/tmp', usePermissionControl: false });
 
     await bridge._handleAssistantEvent(
@@ -1291,7 +1268,7 @@ describe('ClaudeBridge - permission control mode', () => {
     );
 
     const toolMsg = im.messages.find(m => m.ccType === 'agent_tool');
-    expect(toolMsg.payload.state).toBe('pending');
-    expect(toolMsg.payload.requires_approval).toBe(true);
+    expect(toolMsg.payload.state).toBe('executing');
+    expect(toolMsg.payload.requires_approval).toBeUndefined();
   });
 });

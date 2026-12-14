@@ -102,6 +102,7 @@ function codexToolPayload(action, basePayload = {}) {
 
 class CodexBridge {
   constructor(imClient, options = {}) {
+    this._usageStore = options.usageStore || null;
     this.imClient = imClient;
     this._queue = new ProcessQueue({
       maxConcurrency: options.maxConcurrency || 5,
@@ -123,6 +124,24 @@ class CodexBridge {
 
   getQueueStatus() {
     return this._queue.getStatus();
+  }
+
+  activeSummary(limit = 5) {
+    const now = Date.now();
+    return [...this._activeProcesses.entries()].slice(0, limit).map(([msgID, entry]) => ({
+      kind: 'runtime_turn',
+      runtime: 'codex',
+      msg_id: msgID,
+      request_id: entry.requestId || '',
+      trace_id: entry.traceId || '',
+      session_id: entry.sessionID || '',
+      pid: entry.proc?.pid || null,
+      elapsed_ms: Math.max(0, now - (entry.startedAt || now)),
+      last_event: entry.lastEvent || null,
+      process_exit_seen: !!entry.processExitSeen,
+      process_close_seen: !!entry.processCloseSeen,
+      terminal_state: entry.streamEnded ? 'settled' : '',
+    }));
   }
 
   async killAll() {
@@ -210,6 +229,11 @@ class CodexBridge {
   }
 
   async _runCodex(msgID, replyTo, content, sessionID, options = {}) {
+    const usageRun = require('./usage-collector').startUsageRun(this._usageStore, {
+      runtime: 'codex', owner: replyTo, sessionID, cwd: options.cwd,
+      runtimeSessionId: options.runtimeSessionId, requestId: options.requestId,
+      taskID: options.usageMetadata?.task_id, taskCategory: options.usageMetadata?.task_category,
+    });
     const cwd = options.cwd || process.cwd();
     const allowUnsafeSandbox = options.allowUnsafeSandbox ?? this._allowUnsafeSandbox;
     const sandboxEnv = allowUnsafeSandbox
@@ -228,6 +252,7 @@ class CodexBridge {
       requestId: options.requestId || msgID,
       traceId: options.traceId || options.requestId || msgID,
       runtime: 'codex',
+      startedAt: Date.now(),
       streamStarted: false,
       streamEnded: false,
       cancelled: false,
@@ -281,6 +306,7 @@ class CodexBridge {
     });
 
     const parser = new CodexJsonlParser({
+      onUsageEvent: event => usageRun?.observe(event),
       runtimeVersion: entry.runtimeVersion,
       model: entry.model,
     });
@@ -331,6 +357,7 @@ class CodexBridge {
         error: entry.cancelled ? 'Codex 本次回复已取消。' : error.message,
       });
     } finally {
+      usageRun?.finish(entry.cancelled ? 'interrupted' : parser.endPayload?.exit_code === 0 ? 'succeeded' : 'failed');
       await streamBuffer.end();
       this._activeProcesses.delete(msgID);
     }

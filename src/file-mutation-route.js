@@ -352,6 +352,7 @@ class FileMutationService {
     this.transferStateDir = options.transferStateDir || `${options.stateDir}-transfers`;
     this.bindingPath = options.identityBindingPath;
     this.platformAdapters = options.platformAdapters || null;
+    this.homeDir = options.homeDir;
     this.stateStore = options.stateStore || null;
     this.executor = options.executor || null;
     this.transferManager = options.transferManager || null;
@@ -408,6 +409,7 @@ class FileMutationService {
         getSession: async sessionID => this._session(sessionID),
         authorizeWorkspace: input => this._authorizeWorkspace(input),
         authorizeSensitive: input => this._authorizeSensitive(input),
+        homeDir: this.homeDir,
       });
       this.transferManager = this.transferManager || new FileMutationTransferManager({
         executor: this.executor,
@@ -485,7 +487,7 @@ class FileMutationService {
             cc_type: RESPONSE_BY_REQUEST[data.cc_type],
             v: 2,
             min_v: 2,
-            mutation_v: 1,
+            mutation_v: data.mutation_v === 3 ? 3 : 1,
             request_id: data.request_id,
             trace_id: data.trace_id,
             operation_id: data.operation_id,
@@ -493,7 +495,13 @@ class FileMutationService {
             operation_expires_at: data.operation_expires_at,
             transfer_id: data.transfer_id,
             agent_id: data.agent_id,
-            session_id: data.session_id,
+            ...(data.mutation_v === 3
+              ? {
+                authorization_scope: data.authorization_scope,
+                workspace_path: data.workspace_path,
+                path: data.path,
+              }
+              : { session_id: data.session_id }),
             workspace_id: data.workspace_id,
             status: 'error',
             state: 'unknown',
@@ -508,7 +516,7 @@ class FileMutationService {
             cc_type: RESPONSE_BY_REQUEST[data?.cc_type],
             v: 2,
             min_v: 2,
-            mutation_v: 1,
+            mutation_v: data?.mutation_v === 3 ? 3 : 1,
             request_id: boundedOrEmpty(data?.request_id),
             trace_id: boundedOrEmpty(data?.trace_id),
             transfer_id: '',
@@ -529,7 +537,7 @@ class FileMutationService {
           cc_type: RESPONSE_BY_REQUEST[data.cc_type],
           v: 2,
           min_v: 2,
-          mutation_v: 1,
+          mutation_v: data?.mutation_v === 3 ? 3 : 1,
           request_id: boundedOrEmpty(data?.request_id),
           trace_id: boundedOrEmpty(data?.trace_id),
           transfer_id: boundedOrEmpty(data?.transfer_id),

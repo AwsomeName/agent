@@ -34,18 +34,21 @@ const COMMON_FIELDS = Object.freeze([
   'operation_expires_at',
   'transfer_id',
   'agent_id',
+  'authorization_scope',
   'session_id',
   'workspace_id',
   'workspace_path',
+  'path',
 ]);
 const FIELDS_BY_REQUEST = Object.freeze({
   file_mutation_begin_request: [
+    'operation_fingerprint',
     'operation',
-    'path',
     'encoding',
     'total_bytes',
     'content_sha256',
     'expected_sha256',
+    'expected_file_identity',
     'overwrite',
     'chunk_size',
     'chunk_count',
@@ -67,6 +70,7 @@ const SHA256_RE = /^[0-9a-f]{64}$/;
 const CHUNK_BYTES = 4096;
 const MAX_CHUNKS = 512;
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_MARKDOWN_BYTES = 256 * 1024;
 const TRANSFER_TTL_MS = 10 * 60 * 1000;
 const OPERATION_SKEW_MS = 5 * 60 * 1000;
 const TOMBSTONE_TTL_MS = 30 * 60 * 1000;
@@ -111,14 +115,14 @@ function validateTransferEnvelope(data) {
   validateID(data.request_id, 'request_id');
   validateID(data.trace_id, 'trace_id');
   validateID(data.agent_id, 'agent_id');
-  validateID(data.session_id, 'session_id');
+  if (data.mutation_v === 1) validateID(data.session_id, 'session_id');
   validateID(data.workspace_id, 'workspace_id');
   validateOperationIdentity(data);
   if (data.workspace_path !== undefined
     && (typeof data.workspace_path !== 'string' || !data.workspace_path)) {
     throw codedError('FILE_INVALID_REQUEST', 'workspace_path is invalid');
   }
-  if (data.v !== 2 || data.min_v !== 2 || data.mutation_v !== 1) {
+  if (data.v !== 2 || data.min_v !== 2 || ![1, 3].includes(data.mutation_v)) {
     throw codedError('FILE_INVALID_REQUEST', 'File transfer protocol version is invalid');
   }
   if (data.sender !== undefined
@@ -134,24 +138,49 @@ function validateTransferEnvelope(data) {
   if (!TRANSFER_ID_RE.test(data.transfer_id || '')) {
     throw codedError('FILE_INVALID_REQUEST', 'transfer_id must be a canonical UUID v4');
   }
+  if (data.mutation_v === 3) {
+    if (data.authorization_scope !== 'paired_workspace_markdown'
+      || data.session_id !== undefined
+      || typeof data.path !== 'string' || !data.path
+      || typeof data.workspace_path !== 'string' || !data.workspace_path
+      || data.operation !== undefined && data.operation !== 'write'
+      || path.isAbsolute(data.path)
+      || path.normalize(data.path) !== data.path
+      || path.extname(data.path).toLowerCase() !== '.md') {
+      throw codedError('FILE_INVALID_REQUEST', 'Markdown transfer authorization is invalid');
+    }
+  } else if (data.authorization_scope !== undefined) {
+    throw codedError('FILE_INVALID_REQUEST', 'Session transfer forbids authorization_scope');
+  } else if (data.cc_type !== 'file_mutation_begin_request' && data.path !== undefined) {
+    throw codedError('FILE_INVALID_REQUEST', 'Unexpected file transfer field: path');
+  }
   if (data.cc_type === 'file_mutation_begin_request') {
     if (!['write', 'create_file'].includes(data.operation)
       || !['utf8', 'binary'].includes(data.encoding)
       || !Number.isInteger(data.total_bytes)
-      || data.total_bytes < 1
-      || data.total_bytes > MAX_FILE_BYTES
+      || data.total_bytes < (data.mutation_v === 3 ? 0 : 1)
+      || data.total_bytes > (data.mutation_v === 3 ? MAX_MARKDOWN_BYTES : MAX_FILE_BYTES)
       || data.chunk_size !== CHUNK_BYTES
       || data.chunk_count !== Math.ceil(data.total_bytes / CHUNK_BYTES)
-      || data.chunk_count > MAX_CHUNKS
+      || data.chunk_count > (data.mutation_v === 3 ? 64 : MAX_CHUNKS)
       || !SHA256_RE.test(data.content_sha256 || '')) {
       throw codedError('FILE_INVALID_REQUEST', 'File transfer begin metadata is invalid');
     }
     if (data.operation === 'write') {
-      if (!SHA256_RE.test(data.expected_sha256 || '') || data.overwrite !== undefined) {
+      if (!SHA256_RE.test(data.expected_sha256 || '') || data.overwrite !== undefined
+        || (data.mutation_v === 3
+          && (!SHA256_RE.test(data.expected_file_identity || '')
+            || data.encoding !== 'utf8'))) {
         throw codedError('FILE_INVALID_REQUEST', 'Write transfer precondition is invalid');
       }
     } else if (data.overwrite !== false || data.expected_sha256 !== undefined) {
       throw codedError('FILE_INVALID_REQUEST', 'Create transfer precondition is invalid');
+    }
+    if (data.mutation_v === 3 && !SHA256_RE.test(data.operation_fingerprint || '')) {
+      throw codedError('FILE_INVALID_REQUEST', 'Markdown begin fingerprint is invalid');
+    }
+    if (data.mutation_v === 1 && data.operation_fingerprint !== undefined) {
+      throw codedError('FILE_INVALID_REQUEST', 'Session begin forbids operation_fingerprint');
     }
   } else {
     if (!SHA256_RE.test(data.operation_fingerprint || '')) {
@@ -162,7 +191,7 @@ function validateTransferEnvelope(data) {
         || data.chunk_index < 0
         || !Number.isInteger(data.chunk_count)
         || data.chunk_count < 1
-        || data.chunk_count > MAX_CHUNKS
+        || data.chunk_count > (data.mutation_v === 3 ? 64 : MAX_CHUNKS)
         || !Number.isInteger(data.decoded_bytes)
         || data.decoded_bytes < 1
         || data.decoded_bytes > CHUNK_BYTES
@@ -248,6 +277,7 @@ class FileMutationTransferManager {
   async initialize() {
     await this.io.mkdir(this.stateDir, { recursive: true, mode: 0o700 });
     await syncDirectory(this.io, path.dirname(this.stateDir));
+    await this._recoverCommittingManifests();
   }
 
   async handle(from, data) {
@@ -259,18 +289,23 @@ class FileMutationTransferManager {
     const queueKey = data.cc_type === 'file_mutation_begin_request'
       ? '__begin_capacity__'
       : data.transfer_id;
-    const previous = this.tails.get(queueKey) || Promise.resolve();
-    const run = previous.catch(() => {}).then(() => this._handleLocked(from, data));
-    const tail = run.catch(() => {});
-    this.tails.set(queueKey, tail);
-    tail.finally(() => {
-      if (this.tails.get(queueKey) === tail) this.tails.delete(queueKey);
-    });
+    const run = this._enqueue(queueKey, () => this._handleLocked(from, data));
     try {
       return await run;
     } catch (error) {
       return this._error(data, error, false);
     }
+  }
+
+  _enqueue(queueKey, action) {
+    const previous = this.tails.get(queueKey) || Promise.resolve();
+    const run = previous.catch(() => {}).then(action);
+    const tail = run.catch(() => {});
+    this.tails.set(queueKey, tail);
+    tail.finally(() => {
+      if (this.tails.get(queueKey) === tail) this.tails.delete(queueKey);
+    });
+    return run;
   }
 
   async shutdown() {
@@ -312,6 +347,16 @@ class FileMutationTransferManager {
       || data.agent_id !== this.agentID) {
       throw codedError('FILE_WORKSPACE_DENIED', 'File transfer sender is not authorized');
     }
+    if (data.mutation_v === 3) {
+      return this.executor.authorizeTransferRequest({
+        ...data,
+        operation: 'write',
+        encoding: 'utf8',
+      }, {
+        actualSender: from,
+        agentID: this.agentID,
+      });
+    }
     const session = this.sessions?.get(data.session_id);
     if (!session
       || session.clientID !== from
@@ -324,6 +369,15 @@ class FileMutationTransferManager {
   }
 
   _authorization(from, data) {
+    if (data.mutation_v === 3) {
+      return {
+        actual_sender: from,
+        agent_id: data.agent_id,
+        scope: 'paired_workspace_markdown',
+        workspace_id: data.workspace_id,
+        workspace_path: data.workspace_path,
+      };
+    }
     return {
       actual_sender: from,
       agent_id: data.agent_id,
@@ -369,6 +423,9 @@ class FileMutationTransferManager {
       }
       return this._error(data, preview.terminal, false);
     }
+    if (data.mutation_v === 3 && data.operation_fingerprint !== preview.fingerprint) {
+      throw codedError('FILE_IDEMPOTENCY_CONFLICT', 'Markdown begin fingerprint differs');
+    }
     const now = Number(this.now());
     const expiresAt = Math.min(now + TRANSFER_TTL_MS, data.operation_expires_at + OPERATION_SKEW_MS);
     if (expiresAt <= now) {
@@ -390,6 +447,9 @@ class FileMutationTransferManager {
         throw codedError('FILE_TRANSFER_EXPIRED', 'File transfer expired', {
           state: 'expired',
         });
+      }
+      if (['conflict', 'uncertain', 'not_applied'].includes(existing.state)) {
+        return this._terminalStateResponse(data, existing);
       }
       return this._beginResponse(data, existing);
     }
@@ -414,7 +474,7 @@ class FileMutationTransferManager {
       logical_request: logical,
       accepted_at: now,
       expires_at: expiresAt,
-      state: 'receiving',
+      state: data.chunk_count === 0 ? 'ready' : 'receiving',
       received: {},
       tombstone_expires_at: null,
     };
@@ -465,6 +525,9 @@ class FileMutationTransferManager {
 
   async _status(from, data) {
     const manifest = await this._activeManifest(from, data, { allowTerminal: true });
+    if (manifest.state === 'committing') {
+      return this._resumeCommitting(from, data, manifest);
+    }
     return this._statusResponse(data, manifest, manifest.state !== 'receiving'
       && manifest.state !== 'ready'
       && manifest.state !== 'committing');
@@ -478,6 +541,12 @@ class FileMutationTransferManager {
         state: 'aborted',
       });
     }
+    if (manifest.state === 'committing') {
+      return this._resumeCommitting(from, data, manifest);
+    }
+    if (['conflict', 'uncertain', 'not_applied'].includes(manifest.state)) {
+      return this._terminalStateResponse(data, manifest);
+    }
     const indexes = Object.keys(manifest.received).map(Number).sort((a, b) => a - b);
     if (indexes.length !== manifest.logical_request.chunk_count) {
       const error = codedError('FILE_CHUNKS_MISSING', 'File transfer has missing chunks', {
@@ -487,14 +556,45 @@ class FileMutationTransferManager {
       error.missingRanges = ranges(indexes, manifest.logical_request.chunk_count, false);
       throw error;
     }
+    const content = await this._assembledContent(manifest);
+    manifest.state = 'committing';
+    await this._save(manifest);
+    return this._executeCommitting(from, data, manifest, content);
+  }
+
+  async _resumeCommitting(from, data, manifest) {
+    if (manifest.logical_request.mutation_v === 3
+      && !this.stateStore.getOperation(manifest.operation_key)) {
+      return this._settleCommittingError(data, manifest, {
+        code: 'FILE_MUTATION_NOT_APPLIED',
+        message: 'Markdown commit had no durable intent and was not applied',
+        retryable: false,
+        disk_state: 'unchanged',
+      }, 'not_applied');
+    }
+    let content;
+    try {
+      content = await this._assembledContent(manifest);
+    } catch (error) {
+      return this._settleCommittingError(data, manifest, {
+        code: error.code || 'FILE_TRANSFER_STATE_CORRUPT',
+        message: error.message,
+        retryable: false,
+        disk_state: 'unknown',
+      }, 'uncertain');
+    }
+    return this._executeCommitting(from, data, manifest, content);
+  }
+
+  async _assembledContent(manifest) {
     const chunks = [];
     for (let index = 0; index < manifest.logical_request.chunk_count; index += 1) {
-      const bytes = await this.io.readFile(this._chunkPath(data.transfer_id, index));
+      const bytes = await this.io.readFile(this._chunkPath(manifest.transfer_id, index));
       const recorded = manifest.received[String(index)];
-      if (bytes.length !== recorded.bytes || sha256(bytes) !== recorded.sha256) {
+      if (!recorded || bytes.length !== recorded.bytes || sha256(bytes) !== recorded.sha256) {
         throw codedError('FILE_TRANSFER_STATE_CORRUPT', 'Durable chunk content is corrupt', {
           diskState: 'unknown',
-          state: 'committing',
+          state: 'uncertain',
         });
       }
       chunks.push(bytes);
@@ -503,11 +603,14 @@ class FileMutationTransferManager {
     if (content.length !== manifest.logical_request.total_bytes
       || sha256(content) !== manifest.logical_request.content_sha256) {
       throw codedError('FILE_HASH_INVALID', 'Assembled transfer content hash is invalid', {
-        state: 'receiving',
+        diskState: 'unknown',
+        state: 'uncertain',
       });
     }
-    manifest.state = 'committing';
-    await this._save(manifest);
+    return content;
+  }
+
+  async _executeCommitting(from, data, manifest, content) {
     const internal = await this.executor.execute({
       ...manifest.logical_request,
       request_id: data.request_id,
@@ -518,20 +621,25 @@ class FileMutationTransferManager {
       agentID: this.agentID,
     });
     if (internal.status !== 'ok') {
-      manifest.last_error = {
-        code: internal.code,
-        message: internal.message,
-        retryable: internal.retryable === true,
-        disk_state: internal.disk_state || 'unknown',
-      };
-      await this._save(manifest);
-      const error = codedError(internal.code, internal.message, {
-        retryable: internal.retryable === true,
-        diskState: internal.disk_state || 'unknown',
-        state: 'committing',
-      });
-      error.replayed = internal.replayed === true;
-      throw error;
+      if (manifest.logical_request.mutation_v === 3
+        && (internal.code === 'FILE_MUTATION_READY'
+          || internal.code === 'FILE_MUTATION_NOT_APPLIED')) {
+        return this._settleCommittingError(data, manifest, {
+          ...internal,
+          code: 'FILE_MUTATION_NOT_APPLIED',
+          message: 'Durable Markdown intent was proven not to have changed the file',
+          retryable: false,
+          disk_state: 'unchanged',
+        }, 'not_applied');
+      }
+      if (internal.code === 'FILE_MUTATION_READY') {
+        return this._settleCommittingError(data, manifest, internal, 'ready');
+      }
+      if (internal.code === 'FILE_CONTENT_CONFLICT'
+        || (internal.disk_state === 'unchanged' && internal.retryable !== true)) {
+        return this._settleCommittingError(data, manifest, internal, 'conflict');
+      }
+      return this._settleCommittingError(data, manifest, internal, 'uncertain');
     }
     manifest.state = 'committed';
     manifest.result = {
@@ -548,6 +656,29 @@ class FileMutationTransferManager {
     await this._save(manifest);
     await this._removeChunks(manifest);
     return this._committed(data, manifest.result, internal.replayed === true);
+  }
+
+  async _settleCommittingError(data, manifest, internal, state) {
+    manifest.state = state;
+    manifest.last_error = {
+      code: internal.code || 'FILE_MUTATION_STATE_UNCERTAIN',
+      message: internal.message || 'Markdown commit outcome is uncertain',
+      retryable: state === 'ready',
+      disk_state: internal.disk_state || 'unknown',
+    };
+    if (state !== 'ready') {
+      manifest.terminal_at = Number(this.now());
+      manifest.tombstone_expires_at = manifest.terminal_at + TOMBSTONE_TTL_MS;
+    }
+    await this._save(manifest);
+    if (state !== 'ready') await this._removeChunks(manifest);
+    const error = codedError(manifest.last_error.code, manifest.last_error.message, {
+      retryable: state === 'ready',
+      diskState: manifest.last_error.disk_state,
+      state,
+    });
+    error.replayed = internal.replayed === true;
+    return this._error(data, error, false);
   }
 
   async _abort(from, data) {
@@ -582,7 +713,7 @@ class FileMutationTransferManager {
     }
     this._assertManifest(manifest, from, data, data.operation_fingerprint);
     const now = Number(this.now());
-    if (manifest.state === 'committed' || manifest.state === 'aborted') {
+    if (['committed', 'aborted', 'conflict', 'uncertain', 'not_applied'].includes(manifest.state)) {
       if (!options.allowTerminal) return manifest;
       return manifest;
     }
@@ -611,14 +742,26 @@ class FileMutationTransferManager {
 
   _assertManifest(manifest, from, data, fingerprint) {
     if (manifest.sender !== from
+      || manifest.logical_request.mutation_v !== data.mutation_v
       || manifest.authorization.agent_id !== data.agent_id
-      || manifest.authorization.session_id !== data.session_id
       || manifest.authorization.workspace_id !== data.workspace_id
       || manifest.logical_request.operation_id !== data.operation_id
       || manifest.logical_request.operation_created_at !== data.operation_created_at
       || manifest.logical_request.operation_expires_at !== data.operation_expires_at
       || manifest.operation_fingerprint !== fingerprint) {
       throw codedError('FILE_IDEMPOTENCY_CONFLICT', 'File transfer identity differs');
+    }
+    if (data.mutation_v === 3) {
+      if (manifest.authorization.scope !== 'paired_workspace_markdown'
+        || manifest.authorization.workspace_path !== data.workspace_path
+        || manifest.logical_request.workspace_path !== data.workspace_path
+        || manifest.logical_request.path !== data.path
+        || data.authorization_scope !== 'paired_workspace_markdown'
+        || data.session_id !== undefined) {
+        throw codedError('FILE_IDEMPOTENCY_CONFLICT', 'Markdown transfer identity differs');
+      }
+    } else if (manifest.authorization.session_id !== data.session_id) {
+      throw codedError('FILE_IDEMPOTENCY_CONFLICT', 'Session transfer identity differs');
     }
   }
 
@@ -627,11 +770,16 @@ class FileMutationTransferManager {
       request_id: data.request_id,
       trace_id: data.trace_id,
       operation: data.operation,
+      mutation_v: data.mutation_v,
+      transfer_id: data.transfer_id,
       operation_id: data.operation_id,
       operation_created_at: data.operation_created_at,
       operation_expires_at: data.operation_expires_at,
       agent_id: data.agent_id,
-      session_id: data.session_id,
+      ...(data.mutation_v === 1 ? { session_id: data.session_id } : {}),
+      ...(data.authorization_scope === undefined
+        ? {}
+        : { authorization_scope: data.authorization_scope }),
       workspace_id: data.workspace_id,
       ...(data.workspace_path === undefined ? {} : { workspace_path: data.workspace_path }),
       path: data.path,
@@ -639,7 +787,12 @@ class FileMutationTransferManager {
       total_bytes: data.total_bytes,
       content_sha256: data.content_sha256,
       ...(data.operation === 'write'
-        ? { expected_sha256: data.expected_sha256 }
+        ? {
+          expected_sha256: data.expected_sha256,
+          ...(data.expected_file_identity === undefined
+            ? {}
+            : { expected_file_identity: data.expected_file_identity }),
+        }
         : { kind: 'file', overwrite: false }),
       chunk_size: data.chunk_size,
       chunk_count: data.chunk_count,
@@ -647,6 +800,7 @@ class FileMutationTransferManager {
   }
 
   async _assertCapacity(sender, requestedBytes) {
+    await this._expireActiveTransfers();
     const entries = await this.io.readdir(this.stateDir, { withFileTypes: true });
     let globalCount = 0;
     let clientCount = 0;
@@ -673,6 +827,31 @@ class FileMutationTransferManager {
     }
   }
 
+  async _expireActiveTransfers() {
+    const entries = await this.io.readdir(this.stateDir, { withFileTypes: true });
+    const now = Number(this.now());
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !TRANSFER_ID_RE.test(entry.name)) continue;
+      const candidate = await this._load(entry.name, { allowMissing: true });
+      if (!candidate
+        || !['receiving', 'ready'].includes(candidate.state)
+        || !Number.isFinite(candidate.expires_at)
+        || now < candidate.expires_at) continue;
+      await this._enqueue(entry.name, async () => {
+        const manifest = await this._load(entry.name, { allowMissing: true });
+        if (!manifest
+          || !['receiving', 'ready'].includes(manifest.state)
+          || !Number.isFinite(manifest.expires_at)
+          || now < manifest.expires_at) return;
+        manifest.state = 'expired';
+        manifest.expired_at = now;
+        manifest.tombstone_expires_at = now + TOMBSTONE_TTL_MS;
+        await this._save(manifest);
+        await this._removeChunks(manifest);
+      });
+    }
+  }
+
   async _cleanupTombstones() {
     const entries = await this.io.readdir(this.stateDir, { withFileTypes: true });
     const now = Number(this.now());
@@ -680,7 +859,7 @@ class FileMutationTransferManager {
       if (!entry.isDirectory() || !TRANSFER_ID_RE.test(entry.name)) continue;
       const manifest = await this._load(entry.name, { allowMissing: true });
       if (!manifest
-        || !['committed', 'aborted', 'expired'].includes(manifest.state)
+        || !['committed', 'aborted', 'expired', 'conflict', 'uncertain', 'not_applied'].includes(manifest.state)
         || !Number.isFinite(manifest.tombstone_expires_at)
         || now < manifest.tombstone_expires_at) {
         continue;
@@ -701,6 +880,50 @@ class FileMutationTransferManager {
     manifest.tombstone_expires_at = manifest.committed_at + TOMBSTONE_TTL_MS;
     await this._save(manifest);
     await this._removeChunks(manifest);
+  }
+
+  async _recoverCommittingManifests() {
+    const entries = await this.io.readdir(this.stateDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !TRANSFER_ID_RE.test(entry.name)) continue;
+      const manifest = await this._load(entry.name, { allowMissing: true });
+      if (!manifest || manifest.state !== 'committing') continue;
+      const logical = manifest.logical_request || {};
+      if (logical.mutation_v !== 3) continue;
+      const data = {
+        cc_type: 'file_mutation_status_request',
+        v: 2,
+        min_v: 2,
+        mutation_v: logical.mutation_v === 3 ? 3 : 1,
+        request_id: logical.request_id || `recovery-${entry.name}`,
+        trace_id: logical.trace_id || `recovery-${entry.name}`,
+        operation_id: logical.operation_id,
+        operation_created_at: logical.operation_created_at,
+        operation_expires_at: logical.operation_expires_at,
+        transfer_id: manifest.transfer_id,
+        agent_id: logical.agent_id,
+        workspace_id: logical.workspace_id,
+        workspace_path: logical.workspace_path,
+        path: logical.path,
+        operation_fingerprint: manifest.operation_fingerprint,
+        ...(logical.mutation_v === 3
+          ? { authorization_scope: 'paired_workspace_markdown' }
+          : { session_id: logical.session_id }),
+      };
+      try {
+        if (this.stateStore.getOperation(manifest.operation_key)) {
+          await this._authorize(manifest.sender, data);
+        }
+        await this._resumeCommitting(manifest.sender, data, manifest);
+      } catch (error) {
+        await this._settleCommittingError(data, manifest, {
+          code: error.code || 'FILE_MUTATION_STATE_UNCERTAIN',
+          message: error.message,
+          retryable: false,
+          disk_state: 'unknown',
+        }, 'uncertain');
+      }
+    }
   }
 
   _transferDirectory(transferID) {
@@ -762,11 +985,11 @@ class FileMutationTransferManager {
   }
 
   _base(data, status, state, replayed, diskState) {
-    return {
+    const response = {
       cc_type: RESPONSE_BY_REQUEST[data.cc_type],
       v: 2,
       min_v: 2,
-      mutation_v: 1,
+      mutation_v: data.mutation_v === 3 ? 3 : 1,
       request_id: data.request_id,
       trace_id: data.trace_id,
       operation_id: data.operation_id,
@@ -774,13 +997,23 @@ class FileMutationTransferManager {
       operation_expires_at: data.operation_expires_at,
       transfer_id: TRANSFER_ID_RE.test(data.transfer_id || '') ? data.transfer_id : '',
       agent_id: data.agent_id,
-      session_id: data.session_id,
       workspace_id: data.workspace_id,
       status,
       state,
       replayed,
       disk_state: diskState,
     };
+    if (data.mutation_v === 3) {
+      response.authorization_scope = 'paired_workspace_markdown';
+      response.workspace_path = data.workspace_path;
+      response.path = data.path;
+      if (SHA256_RE.test(data.operation_fingerprint || '')) {
+        response.operation_fingerprint = data.operation_fingerprint;
+      }
+    } else {
+      response.session_id = data.session_id;
+    }
+    return response;
   }
 
   _error(data, error, minimal) {
@@ -789,7 +1022,7 @@ class FileMutationTransferManager {
         cc_type: RESPONSE_BY_REQUEST[data?.cc_type],
         v: 2,
         min_v: 2,
-        mutation_v: 1,
+        mutation_v: data?.mutation_v === 3 ? 3 : 1,
         request_id: typeof data?.request_id === 'string'
           && data.request_id
           && Buffer.byteLength(data.request_id, 'utf8') <= 128
@@ -829,7 +1062,8 @@ class FileMutationTransferManager {
 
   _beginResponse(data, manifest) {
     return {
-      ...this._base(data, 'ok', 'receiving', false, 'unchanged'),
+      ...this._base(data, 'ok', manifest.state, false, 'unchanged'),
+      operation_fingerprint: manifest.operation_fingerprint,
       chunk_size: CHUNK_BYTES,
       chunk_count: manifest.logical_request.chunk_count,
       total_bytes: manifest.logical_request.total_bytes,
@@ -852,6 +1086,9 @@ class FileMutationTransferManager {
   _statusResponse(data, manifest, replayed) {
     if (manifest.state === 'committed') return this._committed(data, manifest.result, true);
     if (manifest.state === 'aborted') return this._abortResponse(data, true);
+    if (['conflict', 'uncertain', 'not_applied'].includes(manifest.state)) {
+      return this._terminalStateResponse(data, manifest);
+    }
     const indexes = Object.keys(manifest.received).map(Number).sort((a, b) => a - b);
     return {
       ...this._base(data, 'ok', manifest.state, replayed, 'unchanged'),
@@ -887,6 +1124,22 @@ class FileMutationTransferManager {
         state: 'aborted',
       }), false);
     }
+    if (['conflict', 'uncertain', 'not_applied'].includes(manifest.state)) {
+      const error = codedError(
+        manifest.last_error?.code || (manifest.state === 'conflict'
+          ? 'FILE_CONTENT_CONFLICT'
+          : manifest.state === 'not_applied'
+            ? 'FILE_MUTATION_NOT_APPLIED'
+            : 'FILE_MUTATION_STATE_UNCERTAIN'),
+        manifest.last_error?.message || `Transfer ended in ${manifest.state}`,
+        {
+          diskState: manifest.last_error?.disk_state || 'unknown',
+          state: manifest.state,
+        }
+      );
+      error.replayed = true;
+      return this._error(data, error, false);
+    }
     return this._error(data, codedError('FILE_TRANSFER_EXPIRED', 'Transfer expired', {
       state: 'expired',
     }), false);
@@ -901,7 +1154,13 @@ class FileMutationTransferManager {
       {
         retryable: receipt.retryable === true,
         diskState: receipt.disk_state || 'unchanged',
-        state: receipt.disk_state === 'changed' ? 'committed' : 'unknown',
+        state: receipt.code === 'FILE_CONTENT_CONFLICT'
+          ? 'conflict'
+          : receipt.code === 'FILE_MUTATION_NOT_APPLIED'
+            ? 'not_applied'
+          : receipt.disk_state === 'changed'
+            ? 'committed'
+            : 'uncertain',
       }
     );
     error.replayed = true;

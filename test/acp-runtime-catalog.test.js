@@ -29,7 +29,7 @@ const EXPECTED_LAUNCH = Object.freeze({
 
 describe('built-in ACP runtime descriptor catalog', () => {
   test('generic ACP transport and bridge contain no concrete runtime branches', () => {
-    const agentSource = path.join(__dirname, '..', '..', 'agent', 'src');
+    const agentSource = path.join(__dirname, '..', 'src');
     const sources = [
       path.join(agentSource, 'acp-bridge.js'),
       path.join(agentSource, 'acp', 'process-launcher.js'),

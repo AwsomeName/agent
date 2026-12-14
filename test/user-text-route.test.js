@@ -124,7 +124,7 @@ describe('expired user_text terminal response', () => {
 });
 
 describe('handleUserTextMessage', () => {
-  test('defaults missing permissions to auto_all before calling bridge', async () => {
+  test('defaults missing permissions to Runtime-owned policy before calling bridge', async () => {
     const args = baseArgs();
 
     await handleUserTextMessage(args);
@@ -143,10 +143,10 @@ describe('handleUserTextMessage', () => {
       requestId: 'req-1',
       traceId: 'trace-1',
       permissions: {
-        defaultMode: PERMISSION_MODES.AUTO_ALL,
-        fileRead: PERMISSION_ACTIONS.AUTO_ALLOW,
-        fileEdit: PERMISSION_ACTIONS.AUTO_ALLOW,
-        codeExec: PERMISSION_ACTIONS.AUTO_ALLOW,
+        defaultMode: 'runtime_default',
+        fileRead: PERMISSION_ACTIONS.CONFIRM,
+        fileEdit: PERMISSION_ACTIONS.CONFIRM,
+        codeExec: PERMISSION_ACTIONS.CONFIRM,
       },
     });
   });

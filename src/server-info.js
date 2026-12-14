@@ -14,9 +14,11 @@ function currentTraceID(options = {}) {
 function collectCapabilityProbe(options = {}) {
   const runtimeSnapshot = options.runtimeSnapshot || null;
   const runtimeMeta = options.runtimeMeta || runtimeSnapshot?.defaultRuntime || getRuntimeMeta();
-  const runtimeDiagnostics = options.runtimeDiagnostics
-    || runtimeSnapshot?.diagnostics
-    || getRuntimeMetas({ includeUnavailable: true });
+  const runtimeCount = Array.isArray(runtimeSnapshot?.diagnostics)
+    ? runtimeSnapshot.diagnostics.length
+    : Array.isArray(runtimeSnapshot?.availableRuntimes)
+      ? runtimeSnapshot.availableRuntimes.length
+      : 1;
   const workspacePtyCapability = options.workspacePtyCapability || {};
   const fileMutationCapability = options.fileMutationCapability || {};
   const markdownFileCapability = options.markdownFileCapability || {};
@@ -48,6 +50,9 @@ function collectCapabilityProbe(options = {}) {
       mutation_chunked: !!capabilities.file_mutation_chunked,
       markdown_open_v3: !!capabilities.file_markdown_open_v3,
       markdown_save_v3: !!capabilities.file_markdown_save_v3,
+      markdown_open_v4: !!capabilities.file_markdown_open_v4,
+      markdown_download_v2: !!capabilities.file_markdown_download_v2,
+      markdown_save_chunked_v1: !!capabilities.file_markdown_save_chunked_v1,
     },
     shell: {
       terminal_basic: !!capabilities.terminal_basic,
@@ -73,16 +78,19 @@ function collectCapabilityProbe(options = {}) {
       streaming: !!capabilities.streaming,
       tool_approval_ack: !!capabilities.tool_approval_ack,
       question_answer_ack: !!capabilities.question_answer_ack,
+      question_lifecycle_v1: !!capabilities.question_lifecycle_v1,
     },
   };
 
   return {
+    model_usage: require('./usage-store').getUsageStore().capability(),
     agentVersion: getVersion(),
     agent_version: getVersion(),
     protocolVersion,
     protocol_version: protocolVersion,
     minProtocolVersion: MIN_PROTOCOL_VERSION,
     min_protocol_version: MIN_PROTOCOL_VERSION,
+    capability_probe_complete: true,
     traceId: traceID,
     trace_id: traceID,
     capabilities: grouped,
@@ -104,10 +112,7 @@ function collectCapabilityProbe(options = {}) {
       refresh_state: runtimeSnapshot?.refresh_state || 'direct',
       checked_at: runtimeSnapshot?.checked_at || null,
       stale: !!runtimeSnapshot?.stale,
-      runtimes: runtimeDiagnostics.map((meta) => ({
-        ...meta,
-        capabilities: capabilityMap(meta.capabilities),
-      })),
+      count: runtimeCount,
     },
   };
 }
@@ -245,6 +250,7 @@ function collectServerMeta(options = {}) {
     : { version: 1, roots: [], skills: [], disabled: true, reason: 'capability_disabled' };
 
   return {
+    model_usage: require('./usage-store').getUsageStore().capability(),
     agent_id: String(options.agentID || options.agent_id || process.env.CHATCC_AGENT_ID || ''),
     hostname: os.hostname(),
     os: os.type() + ' ' + os.release(),
@@ -348,13 +354,20 @@ function markdownFileCapabilityMap(capability = {}) {
   return {
     file_markdown_open_v3: capability.file_markdown_open_v3 === true,
     file_markdown_save_v3: capability.file_markdown_save_v3 === true,
+    file_markdown_open_v4: capability.file_markdown_open_v4 === true,
+    file_markdown_download_v2: capability.file_markdown_download_v2 === true,
+    file_markdown_save_chunked_v1: capability.file_markdown_save_chunked_v1 === true,
   };
 }
 
 function markdownFileMetadata(capability = {}) {
-  if (!Number.isSafeInteger(capability.file_markdown_inline_max_bytes)) return {};
   return {
-    file_markdown_inline_max_bytes: capability.file_markdown_inline_max_bytes,
+    ...(Number.isSafeInteger(capability.file_markdown_inline_max_bytes)
+      ? { file_markdown_inline_max_bytes: capability.file_markdown_inline_max_bytes }
+      : {}),
+    ...(Number.isSafeInteger(capability.file_markdown_chunked_max_bytes)
+      ? { file_markdown_chunked_max_bytes: capability.file_markdown_chunked_max_bytes }
+      : {}),
   };
 }
 

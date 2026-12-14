@@ -125,6 +125,18 @@ function validateOperationIdentity(input, options = {}) {
 }
 
 function authorizationObject(authorization) {
+  if (authorization?.scope === 'paired_workspace_markdown') {
+    return {
+      actual_sender: requireOpaque(authorization.actual_sender, 'authorization.actual_sender'),
+      agent_id: requireOpaque(authorization.agent_id, 'authorization.agent_id'),
+      scope: 'paired_workspace_markdown',
+      workspace_id: requireOpaque(authorization.workspace_id, 'authorization.workspace_id'),
+      workspace_path: requireNFCPath(
+        authorization.workspace_path,
+        'authorization.workspace_path'
+      ),
+    };
+  }
   if (authorization?.scope === 'paired_workspace') {
     return {
       actual_sender: requireOpaque(authorization.actual_sender, 'authorization.actual_sender'),
@@ -173,19 +185,37 @@ function buildFileMutationFingerprint(input, authorization, options = {}) {
   validateOperationIdentity(input, options);
   const operation = requireOpaque(input.operation, 'operation');
   const directWorkspace = authorization?.scope === 'paired_workspace';
+  const markdownWorkspace = authorization?.scope === 'paired_workspace_markdown';
   if (directWorkspace && !['create_file', 'rename'].includes(operation)) {
     throw invalid('paired_workspace authorization only supports create_file or rename');
   }
+  if (markdownWorkspace && operation !== 'write') {
+    throw invalid('paired_workspace_markdown authorization only supports write');
+  }
   const base = {
     authorization: authorizationObject(authorization),
-    fingerprint_v: directWorkspace ? 2 : 1,
+    ...(markdownWorkspace
+      ? {
+        chunk_count: requireSafeInteger(input.chunk_count, 'chunk_count'),
+        chunk_size: requireSafeInteger(input.chunk_size, 'chunk_size'),
+      }
+      : {}),
+    fingerprint_v: markdownWorkspace ? 3 : directWorkspace ? 2 : 1,
     operation,
     operation_created_at: input.operation_created_at,
     operation_expires_at: input.operation_expires_at,
     operation_id: input.operation_id,
     overwrite: requireBoolean(input.overwrite, 'overwrite'),
     recursive: requireBoolean(input.recursive, 'recursive'),
+    ...(markdownWorkspace
+      ? { transfer_id: requireOpaque(input.transfer_id, 'transfer_id') }
+      : {}),
   };
+
+  if (markdownWorkspace
+    && (base.chunk_size !== 4096 || base.chunk_count > 64)) {
+    throw invalid('Markdown transfer chunk parameters are invalid');
+  }
 
   if (operation !== 'delete' && (base.overwrite || base.recursive)) {
     throw invalid(`${operation} requires overwrite=false and recursive=false`);
@@ -201,6 +231,14 @@ function buildFileMutationFingerprint(input, authorization, options = {}) {
         total_bytes: requireContentSize(input.total_bytes),
         content_sha256: requireSHA256(input.content_sha256, 'content_sha256'),
         expected_sha256: requireSHA256(input.expected_sha256, 'expected_sha256'),
+        ...(markdownWorkspace
+          ? {
+            expected_file_identity: requireSHA256(
+              input.expected_file_identity,
+              'expected_file_identity'
+            ),
+          }
+          : {}),
       });
       break;
     case 'create_file':

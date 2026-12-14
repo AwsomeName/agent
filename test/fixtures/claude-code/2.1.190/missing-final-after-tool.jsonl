@@ -1,0 +1,5 @@
+{"type":"system","subtype":"init","session_id":"claude-fixture-missing-final","model":"deepseek-v4-pro","claude_code_version":"2.1.190"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"我先检查一下。"}]}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"tool-missing-final-1","name":"Bash","input":{"command":"pwd"}}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tool-missing-final-1","content":"/home/test/project","is_error":false}]}}
+{"type":"result","result":""}

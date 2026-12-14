@@ -41,6 +41,46 @@ function answerFingerprint(answers) {
   return crypto.createHash('sha256').update(stableJSON(answers || {})).digest('hex');
 }
 
+function normalizeQuestionAnswers(answers) {
+  if (!answers || typeof answers !== 'object' || Array.isArray(answers)) return null;
+  const normalized = {};
+  for (const [rawQuestion, rawAnswer] of Object.entries(answers)) {
+    const question = String(rawQuestion || '').trim();
+    if (!question || question.length > 400) return null;
+    if (typeof rawAnswer === 'string') {
+      if (!rawAnswer.trim() || rawAnswer.length > 2000) return null;
+      normalized[question] = rawAnswer;
+      continue;
+    }
+    if (Array.isArray(rawAnswer)
+        && rawAnswer.length > 0
+        && rawAnswer.length <= 32
+        && rawAnswer.every(value => typeof value === 'string' && value.trim() && value.length <= 2000)) {
+      normalized[question] = [...rawAnswer];
+      continue;
+    }
+    return null;
+  }
+  return Object.keys(normalized).length > 0 ? normalized : null;
+}
+
+function expiredQuestionFallbackContent(answers) {
+  const lines = Object.entries(answers).map(([question, answer]) => {
+    const display = Array.isArray(answer) ? answer.join('、') : answer;
+    return `- ${question}\n  答案：${display}`;
+  });
+  return [
+    '我来回答刚才已超时的选择题。请根据以下答案继续同一会话：',
+    ...lines,
+  ].join('\n');
+}
+
+function answersMatchExpiredQuestions(answers, questions) {
+  if (!Array.isArray(questions) || questions.length === 0) return false;
+  const expected = new Set(questions.map(item => String(item?.question || '').trim()).filter(Boolean));
+  return expected.size > 0 && Object.keys(answers).every(question => expected.has(question));
+}
+
 function createAgentMessageRouter(options = {}) {
   const {
     imClient,
@@ -78,10 +118,33 @@ function createAgentMessageRouter(options = {}) {
   } = options;
   const userTextAssemblies = new Map();
   const questionAnswerReceipts = new Map();
+  const questionFallbackReceipts = new Map();
   const routeHandlers = new Map();
+  const usageStore = options.usageStore || require('./usage-store').getUsageStore();
   const register = (types, handler) => {
     for (const type of types) routeHandlers.set(type, handler);
   };
+
+  register(['usage_sync_request', 'usage_health_request'], async (from, data) => {
+    const response = data.cc_type === 'usage_health_request' ? 'usage_health_response' : 'usage_sync_response';
+    let payload;
+    try {
+      payload = response === 'usage_health_response'
+        ? { version: 1, health: usageStore.health(), model_usage: usageStore.capability() }
+        : usageStore.sync(data, { owner: require('./usage-store').hash(from) }, 4096);
+    } catch (error) {
+      payload = { version: 1, ok: false, code: error.code?.startsWith('USAGE_') ? error.code : 'USAGE_SYNC_FAILED' };
+    }
+    await imClient.sendCustomMessage(from, response, {
+      ...payload, request_id: data.request_id || '', trace_id: trace.getTraceId() || data.trace_id || '',
+    }).catch(async () => {
+      usageStore.fault('USAGE_SYNC_DELIVERY_FAILED');
+      await imClient.sendCustomMessage(from, response, {
+        version: 1, ok: false, code: 'USAGE_SYNC_DELIVERY_FAILED', request_id: data.request_id || '',
+      }).catch(() => {});
+    });
+    return true;
+  });
 
   register(['restart_agent', 'upgrade_agent'], (from, data, context) => (
     maintenanceService.handle(from, data, context)
@@ -126,7 +189,14 @@ function createAgentMessageRouter(options = {}) {
     'file_search_request',
     'file_mkdir_request',
     'permission_response',
-  ], (from, data) => handleFileRequest({ imClient, fileService, sessions, from, data }));
+  ], (from, data) => handleFileRequest({
+    imClient,
+    fileService,
+    markdownFileService,
+    sessions,
+    from,
+    data,
+  }));
   register([
     'file_write_request',
     'file_create_request',
@@ -146,6 +216,7 @@ function createAgentMessageRouter(options = {}) {
   register([
     'file_markdown_open_v3_request',
     'file_markdown_save_v3_request',
+    'file_markdown_open_v4_request',
   ], (from, data) => {
     if (!markdownFileService) {
       throw new Error('Markdown file service is unavailable');
@@ -347,12 +418,28 @@ function createAgentMessageRouter(options = {}) {
       fileMutationCapability: fileMutationService?.capability?.(),
       markdownFileCapability: markdownFileService?.capability?.(),
     });
-    imClient.sendCustomMessage(from, 'capability_probe_response', {
-      ...probe,
-      request_id: data.request_id || '',
-      agent_id: config.agentUserID || '',
-      client_id: from,
-    }).catch(error => console.error('[CapabilityProbe] Reply failed:', error.message, error.stack));
+    try {
+      await imClient.sendCustomMessage(from, 'capability_probe_response', {
+        ...probe,
+        request_id: data.request_id || '',
+        agent_id: config.agentUserID || '',
+        client_id: from,
+      });
+    } catch (error) {
+      console.error(
+        '[CapabilityProbe] Reply failed'
+        + ` client=${from}`
+        + ` request_id=${error.request_id || data.request_id || ''}`
+        + ` trace_id=${error.trace_id || probe.trace_id || ''}`
+        + ` agent_version=${error.agent_version || probe.agentVersion || ''}`
+        + ` protocol_version=${error.protocol_version || probe.protocolVersion || ''}`
+        + ` code=${error.code || 'CAPABILITY_PROBE_SEND_FAILED'}`
+        + ` minimum_bytes=${error.minimum_bytes || ''}`
+        + ` max_bytes=${error.max_bytes || ''}`
+        + ` message=${error.message || ''}`,
+        error.stack
+      );
+    }
     return true;
   });
   register(['agent_probe_request'], async (from, data) => {
@@ -497,7 +584,6 @@ function createAgentMessageRouter(options = {}) {
   }
 
   async function handleToolApprovalResponse(from, data) {
-    const approved = data.approved === true;
     const toolUseID = data.tool_use_id || data.msg_id || '';
     const route = resolveSessionControlContext({
       sessions,
@@ -507,35 +593,12 @@ function createAgentMessageRouter(options = {}) {
       controlID: toolUseID,
     });
     const sessionID = route.context?.sessionID || route.sessionID || data.session_id || '';
+    const approved = data.approved;
     const approvalFingerprint = { from, sessionID, toolUseID, approved };
-    console.log(`[Approval] tool_use_id=${toolUseID} approved=${approved} from=${from} session=${sessionID}`);
+    console.log(`[Approval] app_tool_use_id=${toolUseID} approved=${String(approved)} from=${from} session=${sessionID}`);
     if (!route.ok) {
       logControlRouteFailure(from, data, 'tool_approval', toolUseID, route);
       sendToolApprovalError(from, data, toolUseID, route.code, route.message);
-      return;
-    }
-    if (!bridge) {
-      sendToolApprovalError(
-        from,
-        data,
-        toolUseID,
-        'CONTROL_RUNTIME_BRIDGE_UNAVAILABLE',
-        'Agent 当前无法访问该会话的 runtime。'
-      );
-      return;
-    }
-    if (typeof bridge.hasControlRoute === 'function' && !bridge.hasControlRoute(route.context)) {
-      logControlRouteFailure(from, data, 'tool_approval', toolUseID, {
-        ...route,
-        code: 'CONTROL_RUNTIME_BRIDGE_UNAVAILABLE',
-      });
-      sendToolApprovalError(
-        from,
-        data,
-        toolUseID,
-        'CONTROL_RUNTIME_BRIDGE_UNAVAILABLE',
-        'Agent 当前没有该会话对应的活动 runtime Bridge。'
-      );
       return;
     }
     if (!toolUseID) {
@@ -548,7 +611,30 @@ function createAgentMessageRouter(options = {}) {
       );
       return;
     }
+    if (typeof approved !== 'boolean') {
+      sendToolApprovalError(
+        from,
+        data,
+        toolUseID,
+        'CONTROL_DECISION_REQUIRED',
+        '工具审批的 approved 必须是 Boolean。',
+        false
+      );
+      return;
+    }
     const priorDecision = recentToolApprovals?.getDecision?.(approvalFingerprint);
+    if (priorDecision?.found && priorDecision.terminal) {
+      const terminal = normalizeControlResult(priorDecision.result, 'CONTROL_REQUEST_ENDED');
+      sendToolApprovalError(
+        from,
+        data,
+        toolUseID,
+        terminal.code || 'CONTROL_REQUEST_ENDED',
+        terminal.message || '该工具审批请求已经结束。',
+        false
+      );
+      return;
+    }
     if (priorDecision?.found && priorDecision.approved !== approved) {
       sendToolApprovalError(
         from,
@@ -564,6 +650,16 @@ function createAgentMessageRouter(options = {}) {
       await sendToolApprovalAck(from, data, toolUseID, approved);
       return;
     }
+    if (!bridge) {
+      sendToolApprovalError(
+        from,
+        data,
+        toolUseID,
+        'CONTROL_RUNTIME_BRIDGE_UNAVAILABLE',
+        'Agent 当前无法访问该会话的 runtime。'
+      );
+      return;
+    }
     const result = normalizeControlResult(
       await bridge.resolveToolApproval(route.context, approved, {
         explicitUserDecision: data.explicit_user_decision === true,
@@ -571,7 +667,7 @@ function createAgentMessageRouter(options = {}) {
       'CONTROL_NOT_PENDING'
     );
     if (result?.ok && result.delivered !== false) {
-      recentToolApprovals?.mark?.(approvalFingerprint);
+      recentToolApprovals?.mark?.({ ...approvalFingerprint, result });
       logControlRouteResult(route.context, bridge, true);
       await sendToolApprovalAck(from, data, toolUseID, approved, result);
       return;
@@ -654,7 +750,10 @@ function createAgentMessageRouter(options = {}) {
       });
       return;
     }
-    if (typeof bridge.hasControlRoute === 'function' && !bridge.hasControlRoute(route.context)) {
+    const hasQuestionRoute = typeof bridge.hasQuestionAnswerRoute === 'function'
+      ? bridge.hasQuestionAnswerRoute(route.context)
+      : (typeof bridge.hasControlRoute !== 'function' || bridge.hasControlRoute(route.context));
+    if (!hasQuestionRoute) {
       logControlRouteFailure(from, data, 'question_answer', toolUseID, {
         ...route,
         code: 'CONTROL_RUNTIME_BRIDGE_UNAVAILABLE',
@@ -677,9 +776,19 @@ function createAgentMessageRouter(options = {}) {
       });
       return;
     }
+    const normalizedAnswers = normalizeQuestionAnswers(data.answers);
+    if (!normalizedAnswers) {
+      await sendQuestionAnswerError(from, {
+        sessionID, requestID, traceID, toolUseID,
+        code: 'QUESTION_ANSWER_INVALID',
+        message: 'Agent 未接受该选择：answers 必须是非空的问题到答案映射。',
+        retryable: false,
+      });
+      return;
+    }
     pruneQuestionAnswerReceipts();
     const receiptKey = JSON.stringify([from, sessionID, toolUseID, requestID]);
-    const fingerprint = answerFingerprint(data.answers);
+    const fingerprint = answerFingerprint(normalizedAnswers);
     const receipt = questionAnswerReceipts.get(receiptKey);
     if (receipt) {
       if (receipt.answerFingerprint !== fingerprint) {
@@ -690,29 +799,147 @@ function createAgentMessageRouter(options = {}) {
         });
         return;
       }
-      await sendQuestionAnswerAck(from, { sessionID, requestID, traceID, toolUseID });
+      await sendQuestionAnswerAck(from, {
+        sessionID, requestID, traceID, toolUseID,
+        status: receipt.status,
+        resolution: receipt.resolution,
+        newTurnRequestID: receipt.newTurnRequestID,
+      });
       return;
     }
     const result = normalizeControlResult(
-      await bridge.resolveQuestionAnswer(route.context, data.answers),
+      await bridge.resolveQuestionAnswer(route.context, normalizedAnswers),
       'QUESTION_ANSWER_NOT_PENDING'
     );
     if (result?.ok && result.delivered !== false) {
       questionAnswerReceipts.set(receiptKey, {
         answerFingerprint: fingerprint,
+        status: 'accepted',
+        resolution: 'original_turn',
         expiresAt: now() + questionAnswerReceiptTtlMs,
       });
       pruneQuestionAnswerReceipts();
       logControlRouteResult(route.context, bridge, true);
-      await sendQuestionAnswerAck(from, { sessionID, requestID, traceID, toolUseID });
+      await sendQuestionAnswerAck(from, {
+        sessionID, requestID, traceID, toolUseID,
+        status: 'accepted',
+        resolution: 'original_turn',
+      });
       return;
     }
     const code = result?.code || 'QUESTION_ANSWER_NOT_PENDING';
     logControlRouteResult(route.context, bridge, false, code);
+    if (code === 'QUESTION_ANSWER_EXPIRED'
+        && result?.fallback_action === 'start_new_turn'
+        && result?.expired_question) {
+      if (!answersMatchExpiredQuestions(normalizedAnswers, result.expired_question.questions)) {
+        await sendQuestionAnswerError(from, {
+          sessionID, requestID, traceID, toolUseID,
+          code: 'QUESTION_ANSWER_INVALID',
+          message: 'Agent 未接受该选择：答案与已过期问题不匹配。',
+          retryable: false,
+        });
+        return;
+      }
+      const fallbackKey = JSON.stringify([from, sessionID, toolUseID]);
+      const existingFallback = questionFallbackReceipts.get(fallbackKey);
+      if (existingFallback) {
+        if (existingFallback.answerFingerprint !== fingerprint) {
+          await sendQuestionAnswerError(from, {
+            sessionID, requestID, traceID, toolUseID,
+            code: 'QUESTION_ANSWER_IDEMPOTENCY_CONFLICT',
+            message: 'Agent 已把该过期问题的另一个答案降级为新消息，已拒绝重复启动。',
+            retryable: false,
+          });
+          return;
+        }
+        questionAnswerReceipts.set(receiptKey, {
+          answerFingerprint: fingerprint,
+          status: 'accepted_as_new_turn',
+          resolution: 'new_turn',
+          newTurnRequestID: existingFallback.newTurnRequestID,
+          expiresAt: now() + questionAnswerReceiptTtlMs,
+        });
+        await sendQuestionAnswerAck(from, {
+          sessionID, requestID, traceID, toolUseID,
+          status: 'accepted_as_new_turn',
+          resolution: 'new_turn',
+          newTurnRequestID: existingFallback.newTurnRequestID,
+        });
+        return;
+      }
+
+      const newTurnRequestID = `question-fallback-${requestID}`;
+      questionFallbackReceipts.set(fallbackKey, {
+        answerFingerprint: fingerprint,
+        newTurnRequestID,
+        expiresAt: now() + Math.max(questionAnswerReceiptTtlMs, 24 * 60 * 60 * 1000),
+      });
+      questionAnswerReceipts.set(receiptKey, {
+        answerFingerprint: fingerprint,
+        status: 'accepted_as_new_turn',
+        resolution: 'new_turn',
+        newTurnRequestID,
+        expiresAt: now() + questionAnswerReceiptTtlMs,
+      });
+      try {
+        await handleUserTextMessage({
+          from,
+          data: {
+            cc_type: 'user_text',
+            session_id: sessionID,
+            request_id: newTurnRequestID,
+            msg_id: newTurnRequestID,
+            trace_id: traceID,
+            content: expiredQuestionFallbackContent(normalizedAnswers),
+            permissions: result.expired_question.permissions || undefined,
+            source_question_tool_use_id: toolUseID,
+            source_question_request_id: result.expired_question.source_request_id || '',
+          },
+          imClient,
+          bridge,
+          sessions,
+          runtime,
+          sessionsWithTitles,
+          tempFiles,
+          traceID,
+          restoreSessionFromClient,
+          pairedClientIDs,
+        });
+      } catch (error) {
+        questionFallbackReceipts.delete(fallbackKey);
+        questionAnswerReceipts.delete(receiptKey);
+        await sendQuestionAnswerError(from, {
+          sessionID, requestID, traceID, toolUseID,
+          code: 'QUESTION_ANSWER_FALLBACK_FAILED',
+          message: `Agent 未能启动过期答案的新回合：${error.message}`,
+          retryable: true,
+        });
+        return;
+      }
+      await imClient.sendCustomMessage(from, 'question_status', {
+        session_id: sessionID,
+        request_id: result.expired_question.source_request_id || '',
+        answer_request_id: requestID,
+        tool_use_id: toolUseID,
+        status: 'resolved',
+        reason_code: 'QUESTION_ANSWER_FALLBACK_STARTED',
+        resolution: 'new_turn',
+        new_turn_request_id: newTurnRequestID,
+      }).catch(() => {});
+      await sendQuestionAnswerAck(from, {
+        sessionID, requestID, traceID, toolUseID,
+        status: 'accepted_as_new_turn',
+        resolution: 'new_turn',
+        newTurnRequestID,
+      });
+      return;
+    }
     await sendQuestionAnswerError(from, {
       sessionID, requestID, traceID, toolUseID,
       code,
       message: result?.message || 'Agent 尚未建立、已经结束或无法提交该选择请求。',
+      retryable: result?.retryable,
     });
   }
 
@@ -724,20 +951,33 @@ function createAgentMessageRouter(options = {}) {
     while (questionAnswerReceipts.size > maxQuestionAnswerReceipts) {
       questionAnswerReceipts.delete(questionAnswerReceipts.keys().next().value);
     }
+    for (const [key, receipt] of questionFallbackReceipts) {
+      if (receipt.expiresAt <= currentTime) questionFallbackReceipts.delete(key);
+    }
+    while (questionFallbackReceipts.size > maxQuestionAnswerReceipts) {
+      questionFallbackReceipts.delete(questionFallbackReceipts.keys().next().value);
+    }
   }
 
-  async function sendQuestionAnswerAck(to, { sessionID, requestID, traceID, toolUseID }) {
+  async function sendQuestionAnswerAck(to, {
+    sessionID, requestID, traceID, toolUseID,
+    status = 'accepted', resolution = 'original_turn', newTurnRequestID = '',
+  }) {
     await imClient.sendCustomMessage(to, 'question_answer_ack', {
       session_id: sessionID,
       request_id: requestID,
       trace_id: traceID,
       traceId: traceID,
       tool_use_id: toolUseID,
-      status: 'accepted',
+      status,
+      resolution,
+      new_turn_request_id: newTurnRequestID,
     }).catch(() => {});
   }
 
-  async function sendQuestionAnswerError(to, { sessionID, requestID, traceID, toolUseID, code, message }) {
+  async function sendQuestionAnswerError(to, {
+    sessionID, requestID, traceID, toolUseID, code, message, retryable = true,
+  }) {
     await imClient.sendCustomMessage(to, 'error', {
       session_id: sessionID,
       request_id: requestID,
@@ -746,7 +986,7 @@ function createAgentMessageRouter(options = {}) {
       tool_use_id: toolUseID,
       type: 'question_answer_failed',
       code,
-      retryable: true,
+      retryable,
       message,
     }).catch(() => {});
   }

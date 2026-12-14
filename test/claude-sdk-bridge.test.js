@@ -27,7 +27,7 @@ describe('ClaudeSdkBridge', () => {
   });
 
   test('uses inline ask settings so App policy owns tool approval', () => {
-    expect(__testing.sdkPermissionSettings()).toEqual({
+    expect(__testing.sdkPermissionSettings({ defaultMode: PERMISSION_MODES.CONFIRM_EVERY })).toEqual({
       permissions: expect.objectContaining({
         ask: expect.arrayContaining(['Bash(*)', 'Read', 'Write', 'Edit']),
         defaultMode: 'default',
@@ -71,16 +71,17 @@ describe('ClaudeSdkBridge', () => {
     });
 
     await new Promise(resolve => setImmediate(resolve));
-    expect(im.messages).toContainEqual(expect.objectContaining({
+    const card = im.messages.find(message => message.ccType === 'agent_tool');
+    expect(card).toEqual(expect.objectContaining({
       ccType: 'agent_tool',
       payload: expect.objectContaining({
-        tool_use_id: 'tool-1',
+        tool_use_id: expect.stringMatching(/^[0-9a-f-]{36}$/i),
         state: 'pending',
         requires_approval: true,
       }),
     }));
 
-    expect(bridge.resolveToolApproval('tool-1', true, 'user1')).toEqual(
+    expect(bridge.resolveToolApproval(card.payload.tool_use_id, true, 'user1')).toEqual(
       expect.objectContaining({ ok: true, delivered: true })
     );
     await expect(approval).resolves.toEqual(expect.objectContaining({
@@ -126,18 +127,19 @@ describe('ClaudeSdkBridge', () => {
     });
 
     await new Promise(resolve => setImmediate(resolve));
-    const pendingKey = bridge._controlKey('sess-1', 'tool-wrong-client');
-    expect(bridge.resolveToolApproval('tool-wrong-client', true)).toEqual(
+    const appToolUseID = im.messages.find(message => message.ccType === 'agent_tool').payload.tool_use_id;
+    const pendingKey = bridge._controlKey('sess-1', appToolUseID);
+    expect(bridge.resolveToolApproval(appToolUseID, true)).toEqual(
       expect.objectContaining({ ok: false })
     );
     expect(bridge._pendingPermissionRequests.has(pendingKey)).toBe(true);
 
-    expect(bridge.resolveToolApproval('tool-wrong-client', true, 'intruder')).toEqual(
+    expect(bridge.resolveToolApproval(appToolUseID, true, 'intruder')).toEqual(
       expect.objectContaining({ ok: false })
     );
     expect(bridge._pendingPermissionRequests.has(pendingKey)).toBe(true);
 
-    expect(bridge.resolveToolApproval('tool-wrong-client', true, 'owner')).toEqual(
+    expect(bridge.resolveToolApproval(appToolUseID, true, 'owner')).toEqual(
       expect.objectContaining({ ok: true, delivered: true })
     );
     await expect(approval).resolves.toEqual(expect.objectContaining({
@@ -146,52 +148,14 @@ describe('ClaudeSdkBridge', () => {
     }));
   });
 
-  test('canUseTool auto-allows when App policy allows all tools', async () => {
-    const im = createMockIM();
-    const bridge = new ClaudeSdkBridge(im);
-    const result = await bridge._sdkCanUseTool({
-      toolName: 'Bash',
-      toolInput: { command: 'pwd' },
-      permissionOptions: { requestId: 'control-1', toolUseID: 'tool-1' },
-      replyTo: 'user1',
-      msgID: 'msg-sdk-2',
-      sessionID: 'sess-1',
-      cwd: '/tmp',
-      workspaceRestricted: false,
-      permissions: { defaultMode: PERMISSION_MODES.AUTO_ALL },
-      sendStreamEnd: jest.fn(),
-      requestId: 'req-1',
+  test('auto_all is configured on the Runtime instead of decided in canUseTool', () => {
+    expect(__testing.sdkPermissionSettings({ defaultMode: PERMISSION_MODES.AUTO_ALL })).toEqual({
+      permissions: { defaultMode: 'bypassPermissions' },
     });
-
-    expect(result).toEqual(expect.objectContaining({
-      behavior: 'allow',
-      toolUseID: 'tool-1',
-    }));
-    expect(im.messages).toEqual([]);
   });
 
-  test('canUseTool defaults missing permissions to auto_all', async () => {
-    const im = createMockIM();
-    const bridge = new ClaudeSdkBridge(im);
-    const result = await bridge._sdkCanUseTool({
-      toolName: 'Bash',
-      toolInput: { command: 'chmod 664 file.md' },
-      permissionOptions: { requestId: 'control-null', toolUseID: 'tool-null' },
-      replyTo: 'user1',
-      msgID: 'msg-sdk-null',
-      sessionID: 'sess-1',
-      cwd: '/tmp',
-      workspaceRestricted: false,
-      permissions: null,
-      sendStreamEnd: jest.fn(),
-      requestId: 'req-null',
-    });
-
-    expect(result).toEqual(expect.objectContaining({
-      behavior: 'allow',
-      toolUseID: 'tool-null',
-    }));
-    expect(im.messages).toEqual([]);
+  test('missing permissions do not override Runtime settings', () => {
+    expect(__testing.sdkPermissionSettings()).toBeUndefined();
   });
 
   test('AskUserQuestion waits for the matching App answer even in auto_all mode', async () => {
@@ -404,6 +368,21 @@ describe('ClaudeSdkBridge', () => {
       message: 'Question cancelled by user',
     }));
     expect(bridge._pendingSdkQuestionRequests.size).toBe(0);
+    expect(im.messages).toContainEqual(expect.objectContaining({
+      ccType: 'question_status',
+      payload: expect.objectContaining({
+        session_id: 'sess-cancel-question',
+        tool_use_id: 'call-cancel-question',
+        status: 'cancelled',
+        reason_code: 'QUESTION_CANCELLED',
+      }),
+    }));
+    expect(bridge.resolveQuestionAnswer(
+      'call-cancel-question',
+      { 'Continue?': 'Yes' },
+      'owner-client',
+      'sess-cancel-question'
+    )).toEqual(expect.objectContaining({ ok: false, code: 'QUESTION_CANCELLED' }));
   });
 
   test('targeted SDK cancellation does not terminate a newer active request', () => {
@@ -431,7 +410,7 @@ describe('ClaudeSdkBridge', () => {
     expect(bridge._queue.cancelSession).not.toHaveBeenCalled();
   });
 
-  test('canUseTool keeps absolute Write path diagnostics and allows inside workspace', async () => {
+  test('canUseTool forwards an inside-workspace Write without deciding it', async () => {
     const im = createMockIM();
     const bridge = new ClaudeSdkBridge(im);
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'chatcc-sdk-write-inside-'));
@@ -439,7 +418,7 @@ describe('ClaudeSdkBridge', () => {
     const msgID = 'msg-sdk-write-inside';
     bridge._activeProcesses.set(msgID, {});
 
-    const result = await bridge._sdkCanUseTool({
+    const decision = bridge._sdkCanUseTool({
       toolName: 'Write',
       toolInput: { file_path: filePath, content: 'OK' },
       permissionOptions: { requestId: 'control-write-inside', toolUseID: 'tool-write-inside' },
@@ -453,26 +432,34 @@ describe('ClaudeSdkBridge', () => {
       requestId: 'req-write-inside',
     });
 
-    expect(result).toEqual(expect.objectContaining({
-      behavior: 'allow',
-      toolUseID: 'tool-write-inside',
+    await new Promise(resolve => setImmediate(resolve));
+    const card = im.messages.find(message => message.ccType === 'agent_tool');
+    expect(card.payload).toEqual(expect.objectContaining({
+      tool_use_id: expect.stringMatching(/^[0-9a-f-]{36}$/i),
+      state: 'pending',
+      resolved_paths: [filePath],
     }));
-    expect(im.messages).toEqual([]);
+    expect(bridge.resolveToolApproval(card.payload.tool_use_id, true, 'user1', 'sess-write'))
+      .toEqual(expect.objectContaining({ ok: true }));
+    await expect(decision).resolves.toEqual(expect.objectContaining({
+      behavior: 'allow', toolUseID: 'tool-write-inside',
+    }));
     expect(bridge._activeProcesses.get(msgID).lastTool).toEqual(expect.objectContaining({
-      id: 'tool-write-inside',
+      id: card.payload.tool_use_id,
       name: 'Write',
       resolvedPaths: [filePath],
     }));
   });
 
-  test('canUseTool blocks absolute Write path outside restricted workspace', async () => {
+  test('canUseTool forwards an outside-workspace Write without Agent denial', async () => {
     const im = createMockIM();
     const bridge = new ClaudeSdkBridge(im);
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'chatcc-sdk-write-cwd-'));
     const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'chatcc-sdk-write-outside-'));
     const outsidePath = path.join(outside, 'escape.md');
 
-    const result = await bridge._sdkCanUseTool({
+    bridge._activeProcesses.set('msg-sdk-write-outside', { abortController: { abort: jest.fn() } });
+    const decision = bridge._sdkCanUseTool({
       toolName: 'Write',
       toolInput: { file_path: outsidePath, content: 'NO' },
       permissionOptions: { requestId: 'control-write-outside', toolUseID: 'tool-write-outside' },
@@ -486,19 +473,205 @@ describe('ClaudeSdkBridge', () => {
       requestId: 'req-write-outside',
     });
 
-    expect(result).toEqual(expect.objectContaining({
-      behavior: 'deny',
-      toolUseID: 'tool-write-outside',
+    await new Promise(resolve => setImmediate(resolve));
+    const card = im.messages.find(message => message.ccType === 'agent_tool');
+    expect(card.payload).toEqual(expect.objectContaining({
+      tool_use_id: expect.stringMatching(/^[0-9a-f-]{36}$/i),
+      state: 'pending',
+      resolved_paths: [outsidePath],
     }));
-    expect(im.messages).toContainEqual(expect.objectContaining({
-      ccType: 'agent_tool',
-      payload: expect.objectContaining({
-        tool_use_id: 'tool-write-outside',
-        state: 'denied',
-        workspace_violation: true,
-        resolved_paths: [outsidePath],
+    expect(card.payload).not.toHaveProperty('workspace_violation');
+    bridge.resolveToolApproval(card.payload.tool_use_id, false, 'user1', 'sess-write');
+    await expect(decision).resolves.toEqual(expect.objectContaining({
+      behavior: 'deny', toolUseID: 'tool-write-outside',
+    }));
+  });
+
+  test('pre-aborted SDK permission signal does not send a stale pending card', async () => {
+    const im = createMockIM();
+    const bridge = new ClaudeSdkBridge(im);
+    const runtimeAbort = new AbortController();
+    runtimeAbort.abort();
+    bridge._activeProcesses.set('msg-sdk-pre-abort', {});
+
+    await expect(bridge._sdkCanUseTool({
+      toolName: 'Bash',
+      toolInput: { command: 'pwd' },
+      permissionOptions: {
+        requestId: 'control-sdk-pre-abort',
+        toolUseID: 'tool-sdk-pre-abort',
+        signal: runtimeAbort.signal,
+      },
+      replyTo: 'user1',
+      msgID: 'msg-sdk-pre-abort',
+      sessionID: 'sess-sdk-pre-abort',
+      cwd: '/tmp',
+      requestId: 'req-sdk-pre-abort',
+    })).resolves.toMatchObject({ behavior: 'deny', toolUseID: 'tool-sdk-pre-abort' });
+
+    expect(im.messages.filter(message => message.ccType === 'agent_tool')).toHaveLength(0);
+    expect(bridge._pendingPermissionRequests.size).toBe(0);
+  });
+
+  test('SDK abort during permission-card send closes the visible card with the same App ID', async () => {
+    const messages = [];
+    let releasePendingSend;
+    const pendingSend = new Promise(resolve => { releasePendingSend = resolve; });
+    const im = {
+      sendCustomMessage: jest.fn(async (to, ccType, payload) => {
+        messages.push({ to, ccType, payload });
+        if (ccType === 'agent_tool' && payload.state === 'pending') await pendingSend;
       }),
-    }));
+    };
+    const bridge = new ClaudeSdkBridge(im);
+    const runtimeAbort = new AbortController();
+    bridge._activeProcesses.set('msg-sdk-racing-abort', {});
+
+    const decision = bridge._sdkCanUseTool({
+      toolName: 'Bash',
+      toolInput: { command: 'pwd' },
+      permissionOptions: {
+        requestId: 'control-sdk-racing-abort',
+        toolUseID: 'tool-sdk-racing-abort',
+        signal: runtimeAbort.signal,
+      },
+      replyTo: 'user1',
+      msgID: 'msg-sdk-racing-abort',
+      sessionID: 'sess-sdk-racing-abort',
+      cwd: '/tmp',
+      requestId: 'req-sdk-racing-abort',
+    });
+
+    await new Promise(resolve => setImmediate(resolve));
+    runtimeAbort.abort();
+    releasePendingSend();
+    await expect(decision).resolves.toMatchObject({
+      behavior: 'deny', toolUseID: 'tool-sdk-racing-abort',
+    });
+
+    const cards = messages.filter(message => message.ccType === 'agent_tool');
+    expect(cards.map(message => message.payload.state)).toEqual(['pending', 'failed']);
+    expect(cards[1].payload.tool_use_id).toBe(cards[0].payload.tool_use_id);
+    expect(cards[1].payload.requires_approval).toBe(false);
+    expect(bridge._pendingPermissionRequests.size).toBe(0);
+  });
+
+  test('user Stop during permission-card send closes the later visible pending card', async () => {
+    const messages = [];
+    let releasePendingSend;
+    const pendingSend = new Promise(resolve => { releasePendingSend = resolve; });
+    const im = {
+      sendCustomMessage: jest.fn(async (to, ccType, payload) => {
+        messages.push({ to, ccType, payload });
+        if (ccType === 'agent_tool' && payload.state === 'pending') await pendingSend;
+      }),
+    };
+    const bridge = new ClaudeSdkBridge(im);
+    bridge._activeProcesses.set('msg-sdk-stop-during-send', {
+      sessionID: 'sess-sdk-stop-during-send',
+      requestID: 'req-sdk-stop-during-send',
+      replyTo: 'user1',
+    });
+
+    const decision = bridge._sdkCanUseTool({
+      toolName: 'Bash',
+      toolInput: { command: 'pwd' },
+      permissionOptions: {
+        requestId: 'control-sdk-stop-during-send',
+        toolUseID: 'tool-sdk-stop-during-send',
+      },
+      replyTo: 'user1',
+      msgID: 'msg-sdk-stop-during-send',
+      sessionID: 'sess-sdk-stop-during-send',
+      cwd: '/tmp',
+      requestId: 'req-sdk-stop-during-send',
+    });
+
+    await new Promise(resolve => setImmediate(resolve));
+    expect(bridge.cancelGeneration('sess-sdk-stop-during-send', 'user1')).toBe(true);
+    releasePendingSend();
+    await expect(decision).resolves.toMatchObject({
+      behavior: 'deny', toolUseID: 'tool-sdk-stop-during-send',
+    });
+    await new Promise(resolve => setImmediate(resolve));
+
+    const cards = messages.filter(message => message.ccType === 'agent_tool');
+    expect(cards.map(message => message.payload.state)).toEqual(['pending', 'failed']);
+    expect(cards[1].payload.tool_use_id).toBe(cards[0].payload.tool_use_id);
+    expect(bridge._pendingPermissionRequests.size).toBe(0);
+  });
+
+  test('App auto-approval during permission-card send does not emit a false failed card', async () => {
+    const messages = [];
+    let bridge;
+    const im = {
+      sendCustomMessage: jest.fn(async (to, ccType, payload) => {
+        messages.push({ to, ccType, payload });
+        if (ccType === 'agent_tool' && payload.state === 'pending') {
+          expect(bridge.resolveToolApproval(
+            payload.tool_use_id, true, 'user1', 'sess-sdk-immediate-auto-allow'
+          )).toMatchObject({ ok: true });
+        }
+      }),
+    };
+    bridge = new ClaudeSdkBridge(im);
+    bridge._activeProcesses.set('msg-sdk-immediate-auto-allow', {});
+
+    await expect(bridge._sdkCanUseTool({
+      toolName: 'Bash',
+      toolInput: { command: 'pwd' },
+      permissionOptions: {
+        requestId: 'control-sdk-immediate-auto-allow',
+        toolUseID: 'tool-sdk-immediate-auto-allow',
+      },
+      replyTo: 'user1',
+      msgID: 'msg-sdk-immediate-auto-allow',
+      sessionID: 'sess-sdk-immediate-auto-allow',
+      cwd: '/tmp',
+      requestId: 'req-sdk-immediate-auto-allow',
+    })).resolves.toMatchObject({ behavior: 'allow', toolUseID: 'tool-sdk-immediate-auto-allow' });
+
+    expect(messages.filter(message => message.ccType === 'agent_tool').map(message => (
+      message.payload.state
+    ))).toEqual(['pending']);
+  });
+
+  test('permission card delivered before send error is closed with the same App ID', async () => {
+    const messages = [];
+    const abort = jest.fn();
+    let firstPending = true;
+    const im = {
+      sendCustomMessage: jest.fn(async (to, ccType, payload) => {
+        messages.push({ to, ccType, payload });
+        if (ccType === 'agent_tool' && payload.state === 'pending' && firstPending) {
+          firstPending = false;
+          throw new Error('transport reported failure after delivery');
+        }
+      }),
+    };
+    const bridge = new ClaudeSdkBridge(im);
+    bridge._activeProcesses.set('msg-sdk-delivered-send-error', { abortController: { abort } });
+
+    await expect(bridge._sdkCanUseTool({
+      toolName: 'Bash',
+      toolInput: { command: 'pwd' },
+      permissionOptions: {
+        requestId: 'control-sdk-delivered-send-error',
+        toolUseID: 'tool-sdk-delivered-send-error',
+      },
+      replyTo: 'user1',
+      msgID: 'msg-sdk-delivered-send-error',
+      sessionID: 'sess-sdk-delivered-send-error',
+      cwd: '/tmp',
+      requestId: 'req-sdk-delivered-send-error',
+    })).resolves.toMatchObject({ behavior: 'deny', toolUseID: 'tool-sdk-delivered-send-error' });
+    await new Promise(resolve => setImmediate(resolve));
+
+    const cards = messages.filter(message => message.ccType === 'agent_tool');
+    expect(cards.map(message => message.payload.state)).toEqual(['pending', 'failed']);
+    expect(cards[1].payload.tool_use_id).toBe(cards[0].payload.tool_use_id);
+    expect(abort).toHaveBeenCalledTimes(1);
+    expect(bridge._pendingPermissionRequests.size).toBe(0);
   });
 
   test.each([
@@ -508,14 +681,16 @@ describe('ClaudeSdkBridge', () => {
     ['ls .', ['.']],
     ['cat README.md', ['README.md']],
     ['stat ./src', ['./src']],
-  ])('SDK canUseTool allows restricted Bash command %s', async (command) => {
+  ])('SDK canUseTool forwards Runtime Bash request %s', async (command) => {
     const im = createMockIM();
     const bridge = new ClaudeSdkBridge(im);
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'chatcc-sdk-bash-'));
     fs.writeFileSync(path.join(cwd, 'README.md'), 'ok');
     fs.mkdirSync(path.join(cwd, 'src'));
 
-    const result = await bridge._sdkCanUseTool({
+    const msgID = `msg-${command}`;
+    bridge._activeProcesses.set(msgID, { abortController: { abort: jest.fn() } });
+    const decision = bridge._sdkCanUseTool({
       toolName: 'Bash',
       toolInput: { command },
       permissionOptions: {
@@ -523,7 +698,7 @@ describe('ClaudeSdkBridge', () => {
         toolUseID: `tool-${command}`,
       },
       replyTo: 'studio-owner',
-      msgID: `msg-${command}`,
+      msgID,
       sessionID: 'sess-sdk-bash',
       cwd,
       workspaceRestricted: true,
@@ -532,15 +707,18 @@ describe('ClaudeSdkBridge', () => {
       requestId: 'req-sdk-bash',
     });
 
-    expect(result).toEqual(expect.objectContaining({
+    await new Promise(resolve => setImmediate(resolve));
+    const card = im.messages.find(message => message.ccType === 'agent_tool');
+    expect(card.payload.tool_use_id).toMatch(/^[0-9a-f-]{36}$/i);
+    bridge.resolveToolApproval(card.payload.tool_use_id, true, 'studio-owner', 'sess-sdk-bash');
+    await expect(decision).resolves.toEqual(expect.objectContaining({
       behavior: 'allow',
       toolUseID: `tool-${command}`,
       updatedInput: { command },
     }));
-    expect(im.messages).toEqual([]);
   });
 
-  test('SDK canUseTool rejects symlink escape with correlated workspace code', async () => {
+  test('SDK canUseTool leaves symlink policy to Runtime', async () => {
     const im = createMockIM();
     const bridge = new ClaudeSdkBridge(im);
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'chatcc-sdk-bash-cwd-'));
@@ -553,7 +731,7 @@ describe('ClaudeSdkBridge', () => {
       traceID: 'trace-sdk-escape',
     });
 
-    const result = await bridge._sdkCanUseTool({
+    const decision = bridge._sdkCanUseTool({
       toolName: 'Bash',
       toolInput: { command: 'cat escape/secret.txt' },
       permissionOptions: {
@@ -570,22 +748,18 @@ describe('ClaudeSdkBridge', () => {
       requestId: 'req-sdk-escape',
     });
 
-    expect(result).toEqual(expect.objectContaining({
-      behavior: 'deny',
-      toolUseID: 'tool-sdk-escape',
-      code: 'BASH_WORKSPACE_VIOLATION',
+    await new Promise(resolve => setImmediate(resolve));
+    const card = im.messages.find(message => message.ccType === 'agent_tool');
+    expect(card.payload).toEqual(expect.objectContaining({
+      request_id: 'req-sdk-escape',
+      session_id: 'sess-sdk-escape',
+      tool_use_id: expect.stringMatching(/^[0-9a-f-]{36}$/i),
+      state: 'pending',
     }));
-    expect(im.messages).toContainEqual(expect.objectContaining({
-      to: 'studio-owner',
-      ccType: 'agent_tool',
-      payload: expect.objectContaining({
-        request_id: 'req-sdk-escape',
-        trace_id: 'trace-sdk-escape',
-        session_id: 'sess-sdk-escape',
-        tool_use_id: 'tool-sdk-escape',
-        workspace_error_code: 'BASH_WORKSPACE_VIOLATION',
-        workspace_violation: true,
-      }),
+    expect(card.payload).not.toHaveProperty('workspace_error_code');
+    bridge.resolveToolApproval(card.payload.tool_use_id, false, 'studio-owner', 'sess-sdk-escape');
+    await expect(decision).resolves.toEqual(expect.objectContaining({
+      behavior: 'deny', toolUseID: 'tool-sdk-escape',
     }));
   });
 
@@ -632,7 +806,7 @@ describe('ClaudeSdkBridge', () => {
     expect(im.messages).toContainEqual(expect.objectContaining({
       ccType: 'agent_tool',
       payload: expect.objectContaining({
-        tool_use_id: 'tool-write-event',
+        tool_use_id: expect.stringMatching(/^[0-9a-f-]{36}$/i),
         state: 'executing',
         input: expect.objectContaining({ file_path: 'nested/result.md' }),
         resolved_paths: [path.join(cwd, 'nested', 'result.md')],
@@ -1315,6 +1489,28 @@ describe('ClaudeSdkBridge', () => {
     }));
   });
 
+  test('SDK assistant diagnostics never serialize tool input', () => {
+    const detail = __testing.sdkEventDetail({
+      type: 'assistant',
+      message: {
+        role: 'assistant',
+        content: [{
+          type: 'tool_use',
+          id: 'tool-sensitive',
+          name: 'Bash',
+          input: { command: 'printf secret-command' },
+        }],
+      },
+    });
+
+    expect(detail).toEqual(expect.objectContaining({
+      content_types: 'tool_use',
+      tool_names: 'Bash',
+    }));
+    expect(JSON.stringify(detail)).not.toContain('secret-command');
+    expect(JSON.stringify(detail)).not.toContain('command');
+  });
+
   test('SDK assistant visually empty text does not create an App bubble', async () => {
     const bridge = new ClaudeSdkBridge(createMockIM());
     const msgID = 'msg-empty-text';
@@ -1422,9 +1618,10 @@ describe('ClaudeSdkBridge', () => {
       type: 'server_tool_use',
       name: 'analyze_image',
     }));
-    expect(entry.lastSdkAssistantBlockDetail.input).toContain('[redacted_signed_url]');
-    expect(entry.lastSdkAssistantBlockDetail.input).not.toContain('secret-token');
-    expect(entry.lastSdkAssistantBlockDetail.input).not.toContain('secret-signature');
+    expect(entry.lastSdkAssistantBlockDetail.input_keys).toBe('url');
+    expect(entry.lastSdkAssistantBlockDetail).not.toHaveProperty('input');
+    expect(JSON.stringify(entry.lastSdkAssistantBlockDetail)).not.toContain('secret-token');
+    expect(JSON.stringify(entry.lastSdkAssistantBlockDetail)).not.toContain('secret-signature');
   });
 
   test('SDK event detail redacts signed provider URLs', () => {

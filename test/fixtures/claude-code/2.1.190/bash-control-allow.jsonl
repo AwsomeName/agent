@@ -1,0 +1,5 @@
+{"type":"system","subtype":"init","session_id":"claude-fixture-bash","model":"deepseek-v4-pro","claude_code_version":"2.1.190"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"tool-bash-1","name":"Bash","input":{"command":"pwd"}}]}}
+{"type":"control_request","request_id":"ctrl-bash-1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"pwd"}}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tool-bash-1","content":"/home/test/project","is_error":false}]}}
+{"type":"result","result":"当前目录是 /home/test/project。"}

@@ -700,7 +700,7 @@ describe('paired-channel file mutation routing', () => {
 
   test('production bypasses generic request-id dedupe for durable operation receipts', () => {
     const source = fs.readFileSync(
-      path.join(__dirname, '..', '..', 'agent', 'src', 'index.js'),
+      path.join(__dirname, '..', 'src', 'index.js'),
       'utf8'
     );
     expect(source).toContain(

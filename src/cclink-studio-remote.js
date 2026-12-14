@@ -61,6 +61,58 @@ function registryRuntimeReport(snapshot = {}) {
   };
 }
 
+function runtimeReportSummary(report = {}) {
+  return {
+    version: 1,
+    refresh_state: report.refresh_state,
+    checked_at: report.checked_at,
+    stale: !!report.stale,
+    count: Number.isSafeInteger(report.count) ? report.count : 0,
+  };
+}
+
+function runtimeSelectorSummary(runtime = {}) {
+  return {
+    id: runtime.id,
+    label: runtime.label || runtime.id,
+    base_runtime: runtime.base_runtime,
+    runtime_kind: runtime.runtime_kind,
+    capabilities: runtime.capabilities,
+  };
+}
+
+function scopedServerMeta(meta = {}) {
+  const runtimeInventory = meta.runtime_inventory && typeof meta.runtime_inventory === 'object'
+    ? meta.runtime_inventory
+    : {};
+  const {
+    runtime_version: _runtimeVersion,
+    runtime_adapter: _runtimeAdapter,
+    runtime_adapter_status: _runtimeAdapterStatus,
+    runtime_adapter_reason: _runtimeAdapterReason,
+    legacy_cli_bridge: _legacyCliBridge,
+    legacy_cli_deprecated: _legacyCliDeprecated,
+    claude_version: _claudeVersion,
+    claudeVersion: _claudeVersionLegacy,
+    ...safeMeta
+  } = meta;
+  return {
+    ...safeMeta,
+    runtimes: Array.isArray(meta.runtimes)
+      ? meta.runtimes.map(runtimeSelectorSummary)
+      : [],
+    runtime_inventory: {
+      version: runtimeInventory.version,
+      refresh_state: runtimeInventory.refresh_state,
+      checked_at: runtimeInventory.checked_at,
+      stale: !!runtimeInventory.stale,
+      count: Array.isArray(runtimeInventory.runtimes)
+        ? runtimeInventory.runtimes.length
+        : 0,
+    },
+  };
+}
+
 function bytes(text) {
   return Buffer.byteLength(String(text || ''), 'utf8');
 }
@@ -169,6 +221,7 @@ class RemoteEventSink {
 class CCLinkStudioRemoteRuntime {
   constructor(options = {}) {
     this.options = options;
+    this.usageStore = options.usageStore || require('./usage-store').getUsageStore();
     this.workspaceRoot = path.resolve(
       options.workspaceRoot
       || process.env.CCLINK_STUDIO_REMOTE_WORKSPACE_ROOT
@@ -261,6 +314,7 @@ class CCLinkStudioRemoteRuntime {
     };
     return okEnvelope(traceID, {
       capabilities,
+      model_usage: this.usageStore.capability(),
       capability_list: Object.keys(capabilities).filter(key => capabilities[key]),
       event_types: REMOTE_EVENT_TYPES,
       scopes_required: {
@@ -271,9 +325,10 @@ class CCLinkStudioRemoteRuntime {
         terminal_pty: 'terminal:pty',
         runtime_probe: 'runtime:probe',
         runtime_session_stream: 'runtime:run',
+        model_usage: 'usage:read',
       },
       workspace_roots: this.publicRoots(principal),
-      runtime_probe: runtimes,
+      runtime_probe: runtimeReportSummary(runtimes),
     });
   }
 
@@ -293,7 +348,7 @@ class CCLinkStudioRemoteRuntime {
     };
     return okEnvelope(traceID, {
       server_meta: {
-        ...meta,
+        ...scopedServerMeta(meta),
         cclink_studio_remote: remoteMeta,
       },
     });
@@ -789,6 +844,7 @@ class CCLinkStudioRemoteRuntime {
       },
     });
     const bridge = new RuntimeBridge(sink, {
+      usageStore: this.usageStore,
       runtime,
       runtimeRegistry: this.runtimeRegistry,
       maxConcurrency: 1,
@@ -807,6 +863,7 @@ class CCLinkStudioRemoteRuntime {
         requestId: body.request_id || traceID,
         traceId: traceID,
         images: Array.isArray(body.images) ? body.images : [],
+        usageMetadata: body.usage_metadata,
         onRuntimeSessionId: (id) => { runtimeSessionId = id; },
         onClaudeSessionId: (id) => { runtimeSessionId = id; },
       });
@@ -823,6 +880,20 @@ class CCLinkStudioRemoteRuntime {
 
   async handleAction(action, body = {}, principal, traceID) {
     switch (action) {
+      case 'usage.sync': {
+        requireScope(principal, 'usage:read');
+        const cwd = await this.assertPath(principal, body.cwd || this.workspaceRoot, { operation: 'runtime_cwd' });
+        try {
+          return okEnvelope(traceID, this.usageStore.sync(body, { project: require('./usage-collector').projectID(cwd.resolved_path) }));
+        } catch (error) {
+          const status = error.code === 'USAGE_CURSOR_INVALID' ? 409
+            : ['USAGE_VERSION_UNSUPPORTED', 'USAGE_LIMIT_INVALID'].includes(error.code) ? 400 : 503;
+          throw new RemoteProtocolError(error.code, error.code, {}, status);
+        }
+      }
+      case 'usage.health':
+        requireScope(principal, 'usage:read');
+        return okEnvelope(traceID, { model_usage: this.usageStore.capability(), health: this.usageStore.health() });
       case 'server_meta': return this.serverMeta(principal, traceID);
       case 'capability_probe': return this.capabilityProbe(principal, traceID);
       case 'protocol_check': return this.protocolCheck(principal, body, traceID);
@@ -978,6 +1049,8 @@ function routeToAction(method, pathname) {
     'GET /cclink-studio/v1/runtime/probe': 'runtime_probe',
     'POST /cclink-studio/v1/runtime/probe': 'runtime_probe',
     'POST /cclink-studio/v1/runtime/session': 'runtime.session',
+    'POST /cclink-studio/v1/usage/sync': 'usage.sync',
+    'GET /cclink-studio/v1/usage/health': 'usage.health',
     'POST /cclink-studio/v1/files/tree': 'files.tree',
     'POST /cclink-studio/v1/files/read': 'files.read',
     'POST /cclink-studio/v1/files/write': 'files.write',
@@ -1008,6 +1081,7 @@ function createCCLinkStudioRemoteServer(options = {}) {
       return;
     }
     let body = {};
+    let sseTerminalSent = false;
     try {
       body = req.method === 'GET'
         ? Object.fromEntries(url.searchParams.entries())
@@ -1015,18 +1089,41 @@ function createCCLinkStudioRemoteServer(options = {}) {
       const token = tokenFromHttpRequest(req, options) || body.remote_session_token || body.token || '';
       const principal = runtime.authenticate(token, options);
       if (action === 'runtime.session' && String(req.headers.accept || '').includes('text/event-stream')) {
-        await runtime.runRuntimeSession(principal, body, traceID, async (event) => {
+        const result = await runtime.runRuntimeSession(principal, body, traceID, async (event) => {
+          if (sseTerminalSent) return;
+          const eventType = event.type || 'message';
+          const isTerminalError = eventType === 'error'
+            || event.ok === false
+            || (event.final === true && Number(event.exit_code || 0) !== 0);
+          if (isTerminalError) sseTerminalSent = true;
           if (!startSse(res, traceID)) return;
-          writeSseEvent(res, event.type || 'message', {
+          writeSseEvent(res, eventType, {
             request_id: event.request_id || body.request_id || '',
             ...event,
             trace_id: event.trace_id || traceID,
           });
         });
+        if (sseTerminalSent) {
+          if (!res.writableEnded && !res.destroyed) res.end();
+          return;
+        }
+        const runtimeSessionId = typeof result?.runtime_session_id === 'string'
+          ? result.runtime_session_id
+          : '';
+        if (!runtimeSessionId.trim()) {
+          throw new RemoteProtocolError(
+            REMOTE_ERROR_CODES.RUNTIME_SESSION_ID_MISSING,
+            'Runtime completed without a session ID',
+            { runtime: result?.runtime || body.runtime || '' },
+            500
+          );
+        }
         if (startSse(res, traceID)) {
+          sseTerminalSent = true;
           writeSseEvent(res, 'done', okEnvelope(traceID, {
             request_id: body.request_id || '',
-            session_id: body.session_id || '',
+            session_id: result.session_id || body.session_id || '',
+            runtime_session_id: runtimeSessionId,
             done: true,
           }));
           if (!res.writableEnded && !res.destroyed) res.end();
@@ -1046,7 +1143,10 @@ function createCCLinkStudioRemoteServer(options = {}) {
         sendJson(res, status, payload, traceID);
         return;
       }
-      writeSseEvent(res, 'error', payload);
+      if (!sseTerminalSent) {
+        sseTerminalSent = true;
+        writeSseEvent(res, 'error', payload);
+      }
       if (!res.writableEnded && !res.destroyed) res.end();
     }
   });
@@ -1092,5 +1192,6 @@ module.exports = {
     globToRegex,
     countEntries,
     routeToAction,
+    scopedServerMeta,
   },
 };
