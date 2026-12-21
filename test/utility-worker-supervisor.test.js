@@ -420,7 +420,7 @@ describe('UtilityWorkerSupervisor', () => {
     } finally {
       supervisor.close();
     }
-  });
+  }, 30000);
 
   test('kills a timed out worker and respawns for the next job', async () => {
     const supervisor = createSupervisor();

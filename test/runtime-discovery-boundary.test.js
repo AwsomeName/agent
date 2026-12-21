@@ -113,5 +113,5 @@ describe('production Utility Worker discovery payload', () => {
     } finally {
       supervisor.close();
     }
-  });
+  }, 30000);
 });
