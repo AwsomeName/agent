@@ -23,7 +23,7 @@ afterAll(() => {
 
 afterEach(async () => {
   for (const store of activeStores.splice(0)) {
-    await store.flush();
+    await store.flushForShutdown({ attempts: 1, retryDelayMs: 0, timeoutMs: 1000 });
   }
 });
 

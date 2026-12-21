@@ -1812,7 +1812,7 @@ class FileMutationStateStore {
         const partIndex = candidate.completed_parts.length;
         const expectedPrevious = partIndex === 0
           ? ''
-          : candidate.completed_parts.at(-1).part_hash;
+          : candidate.completed_parts[candidate.completed_parts.length - 1].part_hash;
         if (candidate.footer
           || payload.part_count !== candidate.part_count
           || payload.part_index !== partIndex
@@ -2117,7 +2117,7 @@ class FileMutationStateStore {
       throw corrupt('Ledger advanced by more than one unguarded generation');
     }
     if (this.generation === maximumGuard.generation + 1) {
-      const previous = this.records.at(-2);
+      const previous = this.records[this.records.length - 2];
       const expectedPrevious = maximumGuard.generation === 0 ? ZERO_HEAD : previous?.headHash;
       if (expectedPrevious !== maximumGuard.head_hash) {
         throw corrupt('Recoverable next generation does not follow the guard head');
@@ -2271,7 +2271,7 @@ class FileMutationStateStore {
       activeCheckpoint: checkpoint.active,
       checkpointCandidate: checkpoint.candidate,
       ledgerPaths,
-      currentLedgerNumber: Number(names.at(-1).slice(7, 13)),
+      currentLedgerNumber: Number(names[names.length - 1].slice(7, 13)),
       partialTailTruncated,
     };
   }
@@ -2367,7 +2367,7 @@ class FileMutationStateStore {
       };
       const committed = await this._commitRecord('checkpoint_part', payload);
       previousPartHash = committed.head_hash;
-      const partRecordSize = Buffer.byteLength(canonicalizeJCS(this.records.at(-1).record), 'utf8');
+      const partRecordSize = Buffer.byteLength(canonicalizeJCS(this.records[this.records.length - 1].record), 'utf8');
       if (partRecordSize > MAX_PART_RECORD_BYTES) {
         throw codedError('FILE_MUTATION_FAILED', 'Complete checkpoint part exceeds 512 KiB');
       }
@@ -2454,7 +2454,7 @@ class FileMutationStateStore {
     }
     if (current.length || parts.length === 0) parts.push(current);
     if (parts.length !== candidate.part_count) throw corrupt('Checkpoint part plan changed');
-    let previousPartHash = candidate.completed_parts.at(-1)?.part_hash || '';
+    let previousPartHash = candidate.completed_parts[candidate.completed_parts.length - 1]?.part_hash || '';
     for (let index = candidate.completed_parts.length; index < parts.length; index += 1) {
       const committed = await this._commitRecord('checkpoint_part', {
         checkpoint_id: candidate.checkpoint_id,

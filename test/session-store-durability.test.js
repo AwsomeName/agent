@@ -1,7 +1,17 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { SessionStore } = require('../src/session-store');
+const { SessionStore: BaseSessionStore } = require('../src/session-store');
+
+// Track every store so cleanup can stop pending retry timers; otherwise a
+// retry scheduled by an injected failure fires after the test file finishes.
+const liveStores = [];
+class SessionStore extends BaseSessionStore {
+  constructor(...args) {
+    super(...args);
+    liveStores.push(this);
+  }
+}
 
 function ioError(code, message = code) {
   const error = new Error(message);
@@ -110,6 +120,9 @@ describe('SessionStore durability barriers', () => {
   });
 
   afterEach(async () => {
+    for (const store of liveStores.splice(0)) {
+      await store.flushForShutdown({ attempts: 1, retryDelayMs: 0, timeoutMs: 1000 });
+    }
     warn.mockRestore();
     await fs.promises.rm(testDir, { recursive: true, force: true });
   });

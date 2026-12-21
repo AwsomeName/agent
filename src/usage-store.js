@@ -89,7 +89,7 @@ class UsageStore {
             this.identity = entry;
           } else {
             const { checksum, ...payload } = entry;
-            const prev = this.entries.at(-1)?.checksum || hash(stable(this.identity));
+            const prev = this.entries[this.entries.length - 1]?.checksum || hash(stable(this.identity));
             if (payload.sequence !== this.entries.length + 1 || payload.previous !== prev || hash(stable(payload)) !== checksum
                 || payload.record?.source_id !== this.identity.source_id) throw usageError('USAGE_JOURNAL_CORRUPT');
             const current = this.records.get(payload.record.record_id);
@@ -122,7 +122,7 @@ class UsageStore {
         if (old && stable(fields) === stable(oldFields)) return old;
         const next = { ...fields, schema_version: 1, source_id: this.identity.source_id, record_id: recordID, updated_at: new Date().toISOString(),
           revision: (old?.revision || 0) + 1, sequence: this.entries.length + 1 };
-        const payload = { sequence: next.sequence, previous: this.entries.at(-1)?.checksum || hash(stable(this.identity)),
+        const payload = { sequence: next.sequence, previous: this.entries[this.entries.length - 1]?.checksum || hash(stable(this.identity)),
           access: previous?.access || { owner: access.owner || null, project: access.project || null }, record: next };
         const entry = { ...payload, checksum: hash(stable(payload)) };
         const line = `${JSON.stringify(entry)}\n`;

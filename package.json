@@ -27,7 +27,7 @@
     "test:cclink-studio": "jest --verbose --runTestsByPath test/cclink-studio-remote.test.js",
     "probe:acp": "node scripts/probe-acp-v1.js",
     "probe:claude-protocol": "node scripts/probe-claude-code-protocol.js",
-    "prepublishOnly": "npm test -- --runInBand"
+    "prepublishOnly": "node scripts/test-isolated.js"
   },
   "keywords": [
     "claude",

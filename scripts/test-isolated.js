@@ -4,7 +4,20 @@ const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
 
-const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-test-'));
+// Agent refuses workspaces under system dirs (/var, /tmp, ...), and macOS's
+// default tmpdir lives under /var, so fall back to a repo-local scratch dir.
+function pickTempBase() {
+  const blocked = ['/etc', '/var', '/private/etc', '/private/var', '/sys', '/proc', '/run', '/boot', '/root', '/srv', '/tmp'];
+  const base = os.tmpdir();
+  let real = base;
+  try { real = fs.realpathSync(base); } catch {}
+  const inBlocked = (p) => blocked.some((b) => p === b || p.startsWith(b + path.sep));
+  if (!inBlocked(base) && !inBlocked(real)) return base;
+  const local = path.join(__dirname, '..', 'coverage', 't');
+  fs.mkdirSync(local, { recursive: true });
+  return local;
+}
+const root = fs.mkdtempSync(path.join(pickTempBase(), 'cc-test-'));
 try {
   const home = path.join(root, 'home');
   const tmp = path.join(root, 'tmp');
