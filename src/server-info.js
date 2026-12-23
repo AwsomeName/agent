@@ -11,6 +11,17 @@ function currentTraceID(options = {}) {
   return options.traceID || options.trace_id || options.traceId || trace.getTraceId() || '';
 }
 
+function terminalCapabilityMeta(workspacePtyCapability = {}) {
+  if (!Object.prototype.hasOwnProperty.call(workspacePtyCapability, 'terminal_workspace_pty')) return {};
+  const { buildTerminalCapability } = require('./terminal-capability-summary');
+  return {
+    terminal_capability: buildTerminalCapability({
+      ptyAvailable: !!workspacePtyCapability.terminal_workspace_pty,
+      reason: workspacePtyCapability.terminal_workspace_pty_reason || '',
+    }),
+  };
+}
+
 function collectCapabilityProbe(options = {}) {
   const runtimeSnapshot = options.runtimeSnapshot || null;
   const runtimeMeta = options.runtimeMeta || runtimeSnapshot?.defaultRuntime || getRuntimeMeta();
@@ -103,6 +114,7 @@ function collectCapabilityProbe(options = {}) {
         terminal_workspace_pty_reason: workspacePtyCapability.terminal_workspace_pty_reason || '',
       }
       : {}),
+    ...terminalCapabilityMeta(workspacePtyCapability),
     ...fileMutationMetadata(fileMutationCapability),
     ...markdownFileMetadata(markdownFileCapability),
     runtime: runtimeMeta.id,
@@ -277,6 +289,7 @@ function collectServerMeta(options = {}) {
         terminal_workspace_pty_reason: workspacePtyCapability.terminal_workspace_pty_reason || '',
       }
       : {}),
+    ...terminalCapabilityMeta(workspacePtyCapability),
     ...fileMutationMetadata(fileMutationCapability),
     ...markdownFileMetadata(markdownFileCapability),
     manifest: runtimeManifest(capabilities),

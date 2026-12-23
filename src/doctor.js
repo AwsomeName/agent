@@ -34,6 +34,7 @@ function usage() {
     'Usage:',
     '  chatcc doctor',
     '  chatcc doctor all',
+    '  chatcc doctor pty',
     '  chatcc doctor claude "hello"',
     '  chatcc doctor codex "hello"',
     '',
@@ -847,6 +848,18 @@ async function runDoctorAll(args = process.argv.slice(3), deps = {}) {
   } catch (error) {
     stdout.write(`environment summary failed: ${error.message}\n`);
     failures.push('environment summary');
+  }
+
+  stdout.write('\n--- Terminal (PTY), informational ---\n');
+  try {
+    const { collectPtyDiagnostic } = require('./pty-doctor');
+    const pty = await (deps.collectPtyDiagnostic || collectPtyDiagnostic)();
+    const cap = pty.terminal_capability || {};
+    stdout.write(`  level: ${cap.level || 'unknown'}${pty.terminal_workspace_pty_reason ? ` (${pty.terminal_workspace_pty_reason})` : ''}\n`);
+    if (cap.remediation_command) stdout.write(`  fix: ${cap.remediation_command}\n`);
+    if (!pty.terminal_workspace_pty) stdout.write('  details: chatcc doctor pty (does not affect the overall result)\n');
+  } catch (error) {
+    stdout.write(`  PTY status unavailable: ${error.message}\n`);
   }
 
   stdout.write('\n--- IM payload budget self-test ---\n');

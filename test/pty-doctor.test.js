@@ -4,6 +4,21 @@ const path = require('path');
 const { collectPtyDiagnostic, runPtyDoctor } = require('../src/pty-doctor');
 const { globalNodeModulesDir } = require('../src/npm-upgrade');
 
+describe('PTY doctor terminal_capability', () => {
+  test('adds a level and reason-specific remediation without changing existing fields', async () => {
+    const report = await collectPtyDiagnostic({
+      npmPrefix: '/opt/npm',
+      platformLimited: false,
+      probeNodePtySupport: async () => ({ available: false, reason: 'node_pty_external_abi_mismatch' }),
+    });
+    expect(report.terminal_capability).toEqual(expect.objectContaining({
+      level: 'command_only',
+      pty_reason: 'node_pty_external_abi_mismatch',
+      remediation_kind: 'reinstall',
+    }));
+  });
+});
+
 describe('read-only PTY doctor', () => {
   let prefix;
 

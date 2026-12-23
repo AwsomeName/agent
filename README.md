@@ -61,6 +61,12 @@ installation and is deliberately ignored. Install the sibling package with the
 command above before the first Agent upgrade to this ownership model if PTY must
 remain continuously available.
 
+`chatcc doctor pty` and `chatcc doctor` also report a `terminal_capability` level
+(`pty`, `command_only`, or `none`) with a reason-specific remediation (reinstall,
+`chmod +x` for the macOS spawn-helper, unset `CHATCC_FORCE_TERMINAL_PTY=0`, or use
+WSL 2 on native Windows). Without PTY, single-command terminal execution remains
+available as a limited mode. The report is informational and never installs anything.
+
 On Linux, `node-pty` may need to compile locally when no matching prebuild is
 published. Python 3.12 requires `node-gyp` 10 or newer. Some distro-packaged npm
 versions still invoke their bundled older `node-gyp` during dependency lifecycle

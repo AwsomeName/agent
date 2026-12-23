@@ -71,6 +71,56 @@ describe('CCLink Studio Remote protocol facade', () => {
     )).toThrow(/audience mismatch/);
   });
 
+  test('reports terminal capability from a real probe, never optimistic before it completes', async () => {
+    const probeNodePtySupport = jest.fn(async () => ({ available: false, reason: 'node_pty_external_not_installed' }));
+    const rt = new CCLinkStudioRemoteRuntime({
+      workspaceRoot: root, allowMockToken: true, autoRefresh: false, probeNodePtySupport,
+    });
+    const p = rt.authenticate(mockToken(root), { allowMockToken: true });
+
+    let result = rt.capabilityProbe(p, 'trace-pty-pending');
+    expect(result.terminal_capability.level).toBe('command_only');
+    expect(result.terminal_capability.pty_reason).toBe('node_pty_probe_pending');
+    expect(result.capabilities.terminal_pty).toBe(false);
+
+    await rt.refreshTerminalProbe();
+    result = rt.capabilityProbe(p, 'trace-pty-missing');
+    expect(result.capabilities.terminal_command).toBe(true);
+    expect(result.capabilities.terminal_pty).toBe(false);
+    expect(result.terminal_capability).toEqual(expect.objectContaining({
+      level: 'command_only',
+      pty_reason: 'node_pty_external_not_installed',
+      remediation_kind: 'install',
+    }));
+    expect(result.terminal_capability.remediation_command).toMatch(/node-pty@1\.1\.0$/);
+    expect(rt.serverMeta(p, 'trace-meta').server_meta.cclink_studio_remote.terminal_capability.level)
+      .toBe('command_only');
+  });
+
+  test('reports pty level once the probe succeeds and none on native Windows profile', async () => {
+    const ok = new CCLinkStudioRemoteRuntime({
+      workspaceRoot: root, allowMockToken: true, autoRefresh: false,
+      probeNodePtySupport: async () => ({ available: true, reason: '' }),
+    });
+    const p = ok.authenticate(mockToken(root), { allowMockToken: true });
+    await ok.refreshTerminalProbe();
+    const result = ok.capabilityProbe(p, 'trace-pty-ok');
+    expect(result.capabilities.terminal_pty).toBe(true);
+    expect(result.terminal_capability.level).toBe('pty');
+
+    const prev = process.env.CHATCC_PLATFORM_PROFILE;
+    process.env.CHATCC_PLATFORM_PROFILE = 'native_windows_limited';
+    try {
+      const win = ok.capabilityProbe(p, 'trace-pty-win');
+      expect(win.terminal_capability.level).toBe('none');
+      expect(win.capabilities.terminal_command).toBe(false);
+      expect(win.capabilities.terminal_pty).toBe(false);
+    } finally {
+      if (prev === undefined) delete process.env.CHATCC_PLATFORM_PROFILE;
+      else process.env.CHATCC_PLATFORM_PROFILE = prev;
+    }
+  });
+
   test('exposes only CCLink Studio routes', () => {
     expect(routeToAction('GET', '/cclink-studio/v1/server_meta')).toBe('server_meta');
     expect(routeToAction('GET', '/retired/v1/server_meta')).toBe('');

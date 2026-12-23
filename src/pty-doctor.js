@@ -5,6 +5,7 @@ const {
   SUPPORTED_NODE_PTY_VERSION,
 } = require('./external-node-pty');
 const { probeNodePtySupport } = require('./terminal-capabilities');
+const { buildTerminalCapability } = require('./terminal-capability-summary');
 
 async function collectPtyDiagnostic(options = {}) {
   const location = externalNodePtyLocation(options);
@@ -26,6 +27,12 @@ async function collectPtyDiagnostic(options = {}) {
     remediation_command: probed.available
       ? ''
       : externalNodePtyInstallCommand(location),
+    terminal_capability: buildTerminalCapability({
+      ...options,
+      ptyAvailable: Boolean(probed.available),
+      reason: probed.reason || '',
+      location,
+    }),
   };
 }
 

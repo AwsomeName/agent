@@ -136,7 +136,20 @@ function externalNodePtyInstallCommand(location, options = {}) {
   return `npm install -g${prefixArg} node-pty@${version}`;
 }
 
+// Read-only: reports whether a pre-ownership-model copy still sits inside the
+// Agent package. It is never loaded; callers only use it to hint at migration.
+function detectLegacyEmbeddedNodePty(options = {}) {
+  const packageRoot = options.agentPackageRoot || path.resolve(__dirname, '..');
+  const fsImpl = options.fsImpl || fs;
+  try {
+    return fsImpl.existsSync(path.join(packageRoot, 'node_modules', 'node-pty', 'package.json'));
+  } catch {
+    return false;
+  }
+}
+
 module.exports = {
+  detectLegacyEmbeddedNodePty,
   externalNodePtyInstallCommand,
   externalNodePtyLocation,
   isNodeAbiMismatch,

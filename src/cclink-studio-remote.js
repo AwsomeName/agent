@@ -5,6 +5,8 @@ const os = require('os');
 const crypto = require('crypto');
 const { WebSocket } = require('ws');
 const { TerminalBridge } = require('./terminal-bridge');
+const { probeNodePtySupport } = require('./terminal-capabilities');
+const { buildTerminalCapability } = require('./terminal-capability-summary');
 const { RuntimeBridge } = require('./runtime-bridge');
 const { RuntimeRegistry } = require('./runtime-registry');
 const { UtilityWorkerSupervisor } = require('./utility-worker-supervisor');
@@ -250,6 +252,7 @@ class CCLinkStudioRemoteRuntime {
     if (options.autoRefresh !== false) {
       this.runtimeRegistry.refresh().catch(() => {});
       this.serverWorkspaceCache.refresh().catch(() => {});
+      this.refreshTerminalProbe();
     }
   }
 
@@ -295,6 +298,7 @@ class CCLinkStudioRemoteRuntime {
   capabilityProbe(principal, traceID) {
     requireScope(principal, 'server:meta');
     const runtimes = registryRuntimeReport(this.runtimeSnapshot());
+    const terminal = this.terminalCapability();
     const capabilities = {
       [REMOTE_CAPABILITIES.SERVER_META]: true,
       [REMOTE_CAPABILITIES.CAPABILITY_PROBE]: true,
@@ -305,8 +309,8 @@ class CCLinkStudioRemoteRuntime {
       [REMOTE_CAPABILITIES.FILE_RENAME]: true,
       [REMOTE_CAPABILITIES.FILE_DELETE]: true,
       [REMOTE_CAPABILITIES.FILE_SEARCH]: true,
-      [REMOTE_CAPABILITIES.TERMINAL_COMMAND]: true,
-      [REMOTE_CAPABILITIES.TERMINAL_PTY]: this.terminalPtyAvailable(),
+      [REMOTE_CAPABILITIES.TERMINAL_COMMAND]: terminal.level !== 'none',
+      [REMOTE_CAPABILITIES.TERMINAL_PTY]: terminal.level === 'pty',
       [REMOTE_CAPABILITIES.RUNTIME_PROBE]: true,
       [REMOTE_CAPABILITIES.RUNTIME_SESSION_STREAM]: true,
       [REMOTE_CAPABILITIES.VERBOSE_PROTOCOL_LOG]: true,
@@ -314,6 +318,7 @@ class CCLinkStudioRemoteRuntime {
     };
     return okEnvelope(traceID, {
       capabilities,
+      terminal_capability: terminal,
       model_usage: this.usageStore.capability(),
       capability_list: Object.keys(capabilities).filter(key => capabilities[key]),
       event_types: REMOTE_EVENT_TYPES,
@@ -345,6 +350,7 @@ class CCLinkStudioRemoteRuntime {
       workspace_roots: this.publicRoots(principal),
       error_codes: Object.values(REMOTE_ERROR_CODES),
       event_types: REMOTE_EVENT_TYPES,
+      terminal_capability: this.terminalCapability(),
     };
     return okEnvelope(traceID, {
       server_meta: {
@@ -400,12 +406,23 @@ class CCLinkStudioRemoteRuntime {
     return [...new Set(roots)];
   }
 
-  terminalPtyAvailable() {
-    try {
-      return require('./terminal-capabilities').terminalCapabilities().pty === true;
-    } catch {
-      try { return !!require('./terminal-capabilities').loadNodePty(); } catch { return false; }
+  // Real bounded spawn probe (same one the workspace PTY uses), cached.
+  // Until the first probe completes the level is command_only with a pending
+  // reason, never an optimistic package-load-only "pty".
+  terminalCapability() {
+    const probe = this._ptyProbe || { available: false, reason: 'node_pty_probe_pending' };
+    return buildTerminalCapability({ ptyAvailable: probe.available, reason: probe.reason });
+  }
+
+  refreshTerminalProbe() {
+    if (!this._ptyProbePromise) {
+      this._ptyProbePromise = Promise.resolve()
+        .then(() => (this.options.probeNodePtySupport || probeNodePtySupport)())
+        .then(result => { this._ptyProbe = { available: !!result.available, reason: result.reason || '' }; })
+        .catch(error => { this._ptyProbe = { available: false, reason: `node_pty_probe_failed:${error?.code || 'UNKNOWN'}` }; })
+        .finally(() => { this._ptyProbePromise = null; });
     }
+    return this._ptyProbePromise;
   }
 
   async explainPath(principal, targetPath, options = {}) {

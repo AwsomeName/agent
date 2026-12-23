@@ -22,6 +22,7 @@ const USAGE = [
   '  stop                 Stop the Agent daemon',
   '  restart              Restart the Agent daemon',
   '  doctor <runtime>     Run runtime diagnostics (claude|codex, codex supports --runtime)',
+  '  doctor pty           Read-only Terminal (node-pty) diagnostic with fix command',
   '  sessions             Inspect local Agent sessions',
   '  usage <command>      Inspect usage health, sync revisions, or backfill local logs',
   '  runtimes             Inspect runtime discovery',
