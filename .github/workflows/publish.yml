@@ -33,5 +33,16 @@ jobs:
 
       - run: npm ci --ignore-scripts
 
-      # `npm publish` runs prepublishOnly, which executes the full test suite.
-      - run: npm publish --provenance --access public
+      # Run the same isolated suite that prepublishOnly would run, but surface
+      # failing test names as annotations so they are visible without log access.
+      - name: Run isolated test suite
+        run: |
+          set +e
+          node scripts/test-isolated.js > test-output.log 2>&1
+          status=$?
+          grep -E '^FAIL |●.*›' test-output.log | sort -u | head -20 | while read -r line; do echo "::error::$line"; done
+          grep -E 'Tests:|Test Suites:' test-output.log | while read -r line; do echo "::notice::$line"; done
+          exit $status
+
+      # Tests already ran above; skip prepublishOnly to avoid running them twice.
+      - run: npm publish --provenance --access public --ignore-scripts

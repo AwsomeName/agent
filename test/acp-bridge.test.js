@@ -218,8 +218,8 @@ function createPermissionControllerFactory(observed, options = {}) {
 }
 
 describe('ACP V1 protocol prototype', () => {
-  test('repository 0.8.54 retains the request-bound Stop convergence implementation', () => {
-    expect(require('../package.json').version).toBe('0.8.54');
+  test('repository 0.8.55 retains the request-bound Stop convergence implementation', () => {
+    expect(require('../package.json').version).toBe('0.8.55');
     expect(typeof AcpBridge.prototype.cancelGeneration).toBe('function');
     expect(typeof AcpBridge.prototype._cancelActiveTurn).toBe('function');
     expect(typeof AcpBridge.prototype._sendStreamEnd).toBe('function');
