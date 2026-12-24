@@ -50,5 +50,5 @@ jobs:
           set +e
           npm publish --provenance --access public --ignore-scripts > publish-output.log 2>&1
           status=$?
-          tail -25 publish-output.log | while read -r line; do echo "::error::$line"; done
+          grep -v "npm notice" publish-output.log | tail -8 | while read -r line; do echo "::error::$line"; done
           exit $status
