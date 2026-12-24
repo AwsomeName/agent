@@ -1,12 +1,12 @@
 {
   "name": "chatcc-agent",
-  "version": "0.8.59",
+  "version": "0.8.60",
   "lockfileVersion": 3,
   "requires": true,
   "packages": {
     "": {
       "name": "chatcc-agent",
-      "version": "0.8.59",
+      "version": "0.8.60",
       "hasInstallScript": true,
       "license": "MIT",
       "os": [
