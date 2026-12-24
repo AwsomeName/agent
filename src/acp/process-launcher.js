@@ -439,6 +439,13 @@ class AcpProcessConnection {
         );
       }
       if (typeof error?.code === 'string' && error.code.startsWith('ACP_')) throw error;
+      // The SDK can reject the pending request before the child's stdout 'end'
+      // event is delivered (observed on Node 24). By now the bounded exit wait
+      // has elapsed, so prefer a transport failure already recorded by the
+      // lifecycle listeners over the generic protocol error.
+      if (this._lifecycleFailure?.code === 'ACP_TRANSPORT_CLOSED') {
+        throw this._lifecycleFailure;
+      }
       throw acpError(
         'ACP_PROTOCOL_ERROR',
         `ACP runtime ${this.descriptor.id} transport failed during the prompt.`,
