@@ -2,7 +2,7 @@ name: Publish to npm
 
 # Push a tag like v0.8.51 to publish. Uses npm Trusted Publishing (OIDC),
 # so no NPM_TOKEN secret is needed. The trusted publisher must be configured
-# on npmjs.com for this repo and workflow file (publish.yml).
+# on npmjs.com for this repo and workflow file (publsh.yml).
 on:
   push:
     tags:
