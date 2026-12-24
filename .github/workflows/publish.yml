@@ -45,4 +45,10 @@ jobs:
           exit $status
 
       # Tests already ran above; skip prepublishOnly to avoid running them twice.
-      - run: npm publish --provenance --access public --ignore-scripts
+      - name: Publish
+        run: |
+          set +e
+          npm publish --provenance --access public --ignore-scripts > publish-output.log 2>&1
+          status=$?
+          tail -25 publish-output.log | while read -r line; do echo "::error::$line"; done
+          exit $status
