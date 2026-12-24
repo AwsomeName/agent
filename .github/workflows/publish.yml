@@ -2,7 +2,7 @@ name: Publish to npm
 
 # Push a tag like v0.8.51 to publish. Uses npm Trusted Publishing (OIDC),
 # so no NPM_TOKEN secret is needed. The trusted publisher must be configured
-# on npmjs.com for this repo and workflow file (publsh.yml).
+# on npmjs.com for this repo and workflow file (publish.yml).
 on:
   push:
     tags:
@@ -16,12 +16,13 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
-          node-version: 24 # ships npm >= 11.5, required for trusted publishing
+          node-version: 24
           registry-url: https://registry.npmjs.org
+          package-manager-cache: false
 
       - name: Tag must match package.json version
         run: |
@@ -47,8 +48,13 @@ jobs:
       # Tests already ran above; skip prepublishOnly to avoid running them twice.
       - name: Publish
         run: |
-          set +e
-          npm publish --provenance --access public --ignore-scripts > publish-output.log 2>&1
-          status=$?
-          grep -v "npm notice" publish-output.log | tail -8 | while read -r line; do echo "::error::$line"; done
-          exit $status
+          echo "::notice::Node $(node -v), npm $(npm -v)"
+          status=0
+          npm publish --provenance --access public --ignore-scripts --loglevel=http > publish-output.log 2>&1 || status=$?
+          # Report only status codes, never request parameters or credentials.
+          awk '/POST [0-9]+ .*oidc\/token\/exchange/ { match($0, /POST [0-9]+/); print "::notice::npm OIDC exchange HTTP " substr($0,RSTART+5,3) }
+               /PUT [0-9]+ https:\/\/registry\.npmjs\.org\/chatcc-agent / { match($0, /PUT [0-9]+/); print "::notice::npm publish HTTP " substr($0,RSTART+4,3) }' publish-output.log
+          if [ "$status" -ne 0 ]; then
+            grep -E '^npm error (code |[0-9]+ (Forbidden|Not Found|Unauthorized)|[A-Z])' publish-output.log | head -5 | while read -r line; do echo "::error::$line"; done
+          fi
+          exit "$status"
