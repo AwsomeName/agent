@@ -3,6 +3,7 @@ const {
   inspectNodePtySpawnHelperAsync,
 } = require('./node-pty-helper');
 const { loadExternalNodePty } = require('./external-node-pty');
+const { loadBundledNodePty, loadBundledNodePtyAsync } = require('./bundled-node-pty');
 const os = require('os');
 
 const DEFAULT_PTY_PROBE_TIMEOUT_MS = 5_000;
@@ -13,12 +14,7 @@ function safeErrorCode(error, fallback) {
   return /^[A-Z0-9_:-]{1,80}$/.test(value) ? value : String(fallback || 'UNKNOWN');
 }
 
-function loadNodePtyModule(options = {}) {
-  const env = options.env || process.env;
-  if (env.CHATCC_FORCE_TERMINAL_PTY === '0') {
-    return { available: false, reason: 'node_pty_disabled', module: null };
-  }
-  if (!options.loadModule) return loadExternalNodePty(options);
+function loadInjectedModule(options) {
   try {
     const nodePty = options.loadModule();
     if (!nodePty || typeof nodePty.spawn !== 'function') {
@@ -31,32 +27,81 @@ function loadNodePtyModule(options = {}) {
   }
 }
 
-function inspectNodePtySupport(options = {}) {
-  const loaded = loadNodePtyModule(options);
-  if (!loaded.available) return loaded;
-  const helper = inspectNodePtySpawnHelper({
-    ...options,
-    packageRoot: options.packageRoot || loaded.packagePath,
-  });
-  if (!helper.available) {
-    return { available: false, reason: helper.reason, module: null };
+// Load lazily so even a broken native external module stays untouched when
+// the bundled copy passes every check requested by the caller.
+function* nodePtyCandidates(options, loadBundle = loadBundledNodePty) {
+  const env = options.env || process.env;
+  if (env.CHATCC_FORCE_TERMINAL_PTY === '0') {
+    yield { available: false, reason: 'node_pty_disabled', module: null };
+    return;
   }
-  return loaded;
+  if (options.loadModule) {
+    yield loadInjectedModule(options);
+    return;
+  }
+  if (options.bundled !== false && env.CHATCC_DISABLE_BUNDLED_PTY !== '1') {
+    yield loadBundle(options);
+  }
+  yield { ...loadExternalNodePty(options), bundled: false };
+}
+
+function withBundledFailure(result, bundled) {
+  if (!bundled) return result;
+  const fallback = { ...result, bundledReason: bundled.reason };
+  if (bundled.helperPath) fallback.bundledHelperPath = bundled.helperPath;
+  if (bundled.reason === 'node_pty_spawn_helper_not_executable'
+      && (result.reason === 'node_pty_external_not_installed'
+        || result.reason === 'node_pty_global_prefix_unresolved')) {
+    fallback.reason = bundled.reason;
+    fallback.helperPath = bundled.helperPath;
+  }
+  return fallback;
+}
+
+function checkedModule(loaded, check) {
+  if (check.available) return loaded;
+  const failure = { ...loaded, available: false, reason: check.reason, module: null };
+  // Keep the original minimal result for injected modules without a package.
+  if (loaded.packagePath && check.helperPath) failure.helperPath = check.helperPath;
+  return failure;
+}
+
+function helperOptions(loaded, options) {
+  return { ...options, packageRoot: loaded.packagePath || options.packageRoot };
+}
+
+function selectNodePtySync(options, inspectHelper) {
+  let bundledFailure;
+  for (const loaded of nodePtyCandidates(options)) {
+    const result = inspectHelper && loaded.available
+      ? checkedModule(loaded, inspectNodePtySpawnHelper(helperOptions(loaded, options)))
+      : loaded;
+    if (result.available || !loaded.bundled) return withBundledFailure(result, bundledFailure);
+    bundledFailure = result;
+  }
+}
+
+function loadNodePtyModule(options = {}) {
+  return selectNodePtySync(options, false);
+}
+
+function inspectNodePtySupport(options = {}) {
+  return selectNodePtySync(options, true);
 }
 
 async function probeNodePtySupport(options = {}) {
-  const loaded = loadNodePtyModule(options);
-  if (!loaded.available) return loaded;
-  const helper = await inspectNodePtySpawnHelperAsync({
-    ...options,
-    packageRoot: options.packageRoot || loaded.packagePath,
-  });
-  if (!helper.available) {
-    return { available: false, reason: helper.reason, module: null };
+  let bundledFailure;
+  for (const candidate of nodePtyCandidates(options, loadBundledNodePtyAsync)) {
+    const loaded = await candidate;
+    let result = loaded;
+    if (loaded.available) {
+      const helper = await inspectNodePtySpawnHelperAsync(helperOptions(loaded, options));
+      const check = helper.available ? await probeNodePtySpawn(loaded.module, options) : helper;
+      result = checkedModule(loaded, check);
+    }
+    if (result.available || !loaded.bundled) return withBundledFailure(result, bundledFailure);
+    bundledFailure = result;
   }
-  const spawnProbe = await probeNodePtySpawn(loaded.module, options);
-  if (!spawnProbe.available) return { ...spawnProbe, module: null };
-  return loaded;
 }
 
 async function probeNodePtySpawn(nodePty, options = {}) {
@@ -109,22 +154,31 @@ async function probeNodePtySpawn(nodePty, options = {}) {
       finish({ available: false, reason: 'node_pty_spawn_timeout' });
     }, timeoutMs);
     timer.unref?.();
-    dataSubscription = proc.onData(chunk => {
-      output = (output + String(chunk || '')).slice(-4_096);
-    });
-    exitSubscription = proc.onExit(event => {
-      const exitCode = Number(event?.exitCode);
-      if (exitCode === 0 && output.includes(PTY_PROBE_MARKER)) {
-        finish({ available: true, reason: '' });
-      } else {
-        finish({
-          available: false,
-          reason: exitCode === 0
-            ? 'node_pty_spawn_marker_missing'
-            : `node_pty_spawn_exit:${Number.isFinite(exitCode) ? exitCode : 'unknown'}`,
-        });
-      }
-    });
+    try {
+      dataSubscription = proc.onData(chunk => {
+        output = (output + String(chunk || '')).slice(-4_096);
+      });
+      exitSubscription = proc.onExit(event => {
+        const exitCode = Number(event?.exitCode);
+        if (exitCode === 0 && output.includes(PTY_PROBE_MARKER)) {
+          finish({ available: true, reason: '' });
+        } else {
+          finish({
+            available: false,
+            reason: exitCode === 0
+              ? 'node_pty_spawn_marker_missing'
+              : `node_pty_spawn_exit:${Number.isFinite(exitCode) ? exitCode : 'unknown'}`,
+          });
+        }
+      });
+    } catch (error) {
+      finish({
+        available: false,
+        reason: `node_pty_spawn_failed:${safeErrorCode(error, 'UNKNOWN')}`,
+      });
+      try { proc.kill(); } catch {}
+      return;
+    }
     try {
       proc.write(input);
     } catch (error) {

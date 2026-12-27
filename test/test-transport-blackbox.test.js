@@ -5,7 +5,10 @@ const path = require('path');
 const { workspaceID } = require('../src/workspace-discovery');
 
 const CLI = path.resolve(__dirname, '../src/cli.js');
-const TEST_NODE_PTY_MODULE = path.resolve(__dirname, '../node_modules/node-pty');
+const bundled = require('../src/bundled-node-pty').loadBundledNodePty();
+const TEST_NODE_PTY_MODULE = bundled.available
+  ? bundled.packagePath
+  : path.resolve(__dirname, '../node_modules/node-pty');
 const realPtyTest = fs.existsSync(path.join(TEST_NODE_PTY_MODULE, 'package.json'))
   ? test
   : test.skip;

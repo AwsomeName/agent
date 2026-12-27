@@ -21,7 +21,9 @@ function classifyReason(reason) {
   if (value === 'node_pty_disabled') return 'enable_env';
   if (value === 'node_pty_global_prefix_unresolved') return 'resolve_prefix';
   if (value === 'node_pty_spawn_helper_not_executable') return 'fix_permissions';
-  if (value === 'node_pty_external_not_installed'
+  // A failed bundled copy can be bypassed with the independent install.
+  if (value.startsWith('node_pty_bundled_')
+      || value === 'node_pty_external_not_installed'
       || value === 'node_pty_external_version_unsupported'
       || value.startsWith('node_pty_external_metadata')
       || value === 'node_pty_external_api_invalid') {

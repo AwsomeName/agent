@@ -40,32 +40,44 @@ parse a command or decide an individual Runtime tool call. See
 npm install -g chatcc-agent
 ```
 
-Persistent interactive Terminal support is optional and independently owned.
-Install the supported `node-pty` version into the same stable npm prefix as the
-global Agent package:
+### Interactive Terminal
+
+The Agent bundles `node-pty@1.2.0-beta.15` prebuilds for macOS and glibc Linux
+(glibc 2.28 or newer) on x64 and arm64. On these targets, try Terminal directly
+after installation. Check the active source and version with `chatcc doctor pty`.
+
+The Agent loads the bundled module, checks the macOS `spawn-helper` when needed,
+and runs a short shell probe before advertising `terminal_workspace_pty`. It
+tries to restore execute permission on its own bundled helper. If any step fails,
+the Agent repeats the checks with an independent `node-pty@1.1.0` installation
+in the global Agent's npm prefix.
+
+For musl, older glibc, or custom Unix builds, install the fallback in that same
+prefix. Set `CHATCC_DISABLE_BUNDLED_PTY=1` in the Agent environment to use only
+the external copy. To check that copy independently, run:
 
 ```bash
 npm install -g --prefix "$(npm config get prefix)" node-pty@1.1.0
-chatcc doctor pty
+CHATCC_DISABLE_BUNDLED_PTY=1 chatcc doctor pty
 chatcc restart
 ```
 
-Agent only discovers, loads, and performs a real bounded probe of that external
-package. Installing or upgrading `chatcc-agent` does not install, rebuild,
-delete, back up, or restore `node-pty`. The diagnostic is read-only and reports
-the expected path plus a precise missing, version, native-load/ABI, helper, or
-spawn failure reason. Native compilation prerequisites remain a user-managed
-machine concern; Agent never installs compilers or privileged system packages.
-A legacy copy under `chatcc-agent/node_modules/node-pty` is not an independent
-installation and is deliberately ignored. Install the sibling package with the
-command above before the first Agent upgrade to this ownership model if PTY must
-remain continuously available.
+`chatcc doctor pty` reports `pty_source` (`bundled`, `external`, or `none`),
+the active version, the bundled path and failure reason, and the expected
+external path and installed version. Both `chatcc doctor pty` and `chatcc doctor`
+report a `terminal_capability` level and remediation. For a permission failure,
+check the exact helper path in the suggested `chmod +x` command. After a fix,
+run the diagnostic again and restart the Agent.
 
-`chatcc doctor pty` and `chatcc doctor` also report a `terminal_capability` level
-(`pty`, `command_only`, or `none`) with a reason-specific remediation (reinstall,
-`chmod +x` for the macOS spawn-helper, unset `CHATCC_FORCE_TERMINAL_PTY=0`, or use
-WSL 2 on native Windows). Without PTY, single-command terminal execution remains
-available as a limited mode. The report is informational and never installs anything.
+`CHATCC_FORCE_TERMINAL_PTY=0` disables both sources. If neither works, Unix
+retains single-command execution (`command_only`). Native Windows has no
+Terminal (`none`), so use WSL 2. PTY availability does not gate installation,
+pairing, chat, sessions, file access, or upgrades.
+
+Agent upgrades replace the bundled files. The external package stays under
+user or administrator control. Agent never installs, rebuilds, removes, or
+repairs that copy. A legacy nested `chatcc-agent/node_modules/node-pty` is
+ignored. Install the independent fallback if needed before upgrading.
 
 On Linux, `node-pty` may need to compile locally when no matching prebuild is
 published. Python 3.12 requires `node-gyp` 10 or newer. Some distro-packaged npm
@@ -139,7 +151,7 @@ chatcc doctor claude "hello"  # Test the Agent -> Claude Code path
 chatcc doctor codex "hello"   # Test Codex runtime discovery and JSONL path (macOS/Linux only)
 chatcc doctor codex --runtime codex_cli_sandbox --cwd ~/project "请运行 pwd"
 chatcc doctor codex --runtime codex_cli_direct --cwd ~/project "请运行 pwd"
-chatcc doctor pty             # Read-only external node-pty path/load/spawn diagnostic
+chatcc doctor pty             # Show PTY source, versions, spawn result and remediation
 chatcc skill list             # List installed global Skills
 chatcc skill install grill-me # Install the built-in grill-me Skill
 chatcc skill doctor grill-me  # Check installed Skill metadata

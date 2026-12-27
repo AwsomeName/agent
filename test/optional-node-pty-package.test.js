@@ -138,8 +138,67 @@ describe('Agent package without an external node-pty installation', () => {
       encoding: 'utf8',
     }).trim()).toBe(require('../package.json').version);
 
-    const workspace = path.join(home, 'workspace');
-    fs.mkdirSync(workspace, { recursive: true });
+    const outbound = exerciseTerminal(cli, { CHATCC_DISABLE_BUNDLED_PTY: '1' });
+    expect(outbound).toContainEqual(expect.objectContaining({
+      cc_type: 'capability_probe_response',
+      payload: expect.objectContaining({
+        capability_map: expect.objectContaining({
+          terminal_workspace_pty: false,
+        }),
+        terminal_workspace_pty_status: 'unavailable',
+        terminal_workspace_pty_reason: 'node_pty_global_prefix_unresolved',
+      }),
+    }));
+    expect(outbound).toContainEqual(expect.objectContaining({
+      cc_type: 'terminal_pty_open_response',
+      payload: expect.objectContaining({
+        request_id: 'optional-pty-open',
+        trace_id: 'optional-pty-open-trace',
+        status: 'error',
+        code: 'TERMINAL_PTY_UNAVAILABLE',
+      }),
+    }));
+  }, 180_000);
+
+  const unixTest = process.platform === 'win32' ? test.skip : test;
+  unixTest('clean tarball provides a real workspace PTY without external node-pty', () => {
+    const cleanPrefix = path.join(root, 'clean-prefix');
+    // Reproduce the global lib/node_modules layout in an isolated local install.
+    execFileSync('npm', ['install', '--prefix', path.join(cleanPrefix, 'lib'), '--omit=optional', tarball], {
+      env: { ...process.env, HOME: home },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const modules = path.join(cleanPrefix, 'lib', 'node_modules');
+    const agent = path.join(modules, 'chatcc-agent');
+    expect(fs.existsSync(path.join(modules, 'node-pty'))).toBe(false);
+    expect(fs.existsSync(path.join(agent, 'node_modules', 'node-pty'))).toBe(false);
+
+    const outbound = exerciseTerminal(path.join(agent, 'src', 'cli.js'), {}, true);
+    expect(outbound).toContainEqual(expect.objectContaining({
+      cc_type: 'capability_probe_response',
+      payload: expect.objectContaining({
+        capability_map: expect.objectContaining({ terminal_workspace_pty: true }),
+        terminal_workspace_pty_status: 'available',
+      }),
+    }));
+    for (const action of ['open', 'close']) {
+      expect(outbound).toContainEqual(expect.objectContaining({
+        cc_type: `terminal_pty_${action}_response`,
+        payload: expect.objectContaining({
+          request_id: `optional-pty-${action}`,
+          terminal_id: 'optional-pty-terminal',
+          status: 'ok',
+        }),
+      }));
+    }
+    expect(outbound).toContainEqual(expect.objectContaining({
+      cc_type: 'terminal_pty_exit',
+      payload: expect.objectContaining({ terminal_id: 'optional-pty-terminal', reason: 'client_close' }),
+    }));
+  }, 180_000);
+
+  function exerciseTerminal(cli, overrides, close = false) {
+    const workspace = fs.mkdtempSync(path.join(home, 'workspace-'));
     const { workspaceID } = require('../src/workspace-discovery');
     const canonicalWorkspace = fs.realpathSync(workspace);
     const input = [
@@ -190,17 +249,36 @@ describe('Agent package without an external node-pty installation', () => {
         },
         timeout_ms: 5_000,
       },
-      { type: 'shutdown' },
     ];
+    if (close) {
+      input.push(
+        {
+          from: 'test-client',
+          data: {
+            cc_type: 'terminal_pty_close',
+            request_id: 'optional-pty-close',
+            trace_id: 'optional-pty-close-trace',
+            terminal_id: 'optional-pty-terminal',
+          },
+        },
+        { type: 'wait_for_outbound', match: { cc_type: 'terminal_pty_close_response' } },
+        { type: 'wait_for_outbound', match: { cc_type: 'terminal_pty_exit' } },
+      );
+    }
+    input.push({ type: 'shutdown' });
     const transport = spawnSync(process.execPath, [cli, 'test-transport'], {
       cwd: workspace,
       env: {
         ...process.env,
         HOME: home,
         CHATCC_LOAD_HOST_ENV: '0',
+        CHATCC_DISABLE_BUNDLED_PTY: '',
+        CHATCC_FORCE_TERMINAL_PTY: '',
+        CHATCC_TEST_NODE_PTY_MODULE: '',
+        ...overrides,
         CHATCC_TEST_TRANSPORT: 'jsonl',
         CHATCC_TEST_TRANSPORT_DRAIN_MS: '5000',
-        CHATCC_TEST_DIR: path.join(home, 'state'),
+        CHATCC_TEST_DIR: path.join(workspace, 'state'),
         CHATCC_WORKSPACES: JSON.stringify([canonicalWorkspace]),
       },
       input: `${input.map(line => JSON.stringify(line)).join('\n')}\n`,
@@ -210,25 +288,6 @@ describe('Agent package without an external node-pty installation', () => {
     });
     expect(transport.status).toBe(0);
 
-    const outbound = jsonLines(transport.stdout).filter(event => event.type === 'outbound');
-    expect(outbound).toContainEqual(expect.objectContaining({
-      cc_type: 'capability_probe_response',
-      payload: expect.objectContaining({
-        capability_map: expect.objectContaining({
-          terminal_workspace_pty: false,
-        }),
-        terminal_workspace_pty_status: 'unavailable',
-        terminal_workspace_pty_reason: 'node_pty_global_prefix_unresolved',
-      }),
-    }));
-    expect(outbound).toContainEqual(expect.objectContaining({
-      cc_type: 'terminal_pty_open_response',
-      payload: expect.objectContaining({
-        request_id: 'optional-pty-open',
-        trace_id: 'optional-pty-open-trace',
-        status: 'error',
-        code: 'TERMINAL_PTY_UNAVAILABLE',
-      }),
-    }));
-  }, 180_000);
+    return jsonLines(transport.stdout).filter(event => event.type === 'outbound');
+  }
 });

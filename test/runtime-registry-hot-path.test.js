@@ -536,12 +536,14 @@ describe('CCLink Studio runtime Registry boundary', () => {
     });
     const serverPrincipal = { ...principal, scopes: ['server:meta'] };
 
+    // Auto-refresh starts a separate asynchronous terminal probe. Drain it before Jest teardown.
     const result = studio.serverMeta(serverPrincipal, 'trace-studio-hung-worker');
 
     expect(result.ok).toBe(true);
     expect(result.server_meta.runtime_inventory.refresh_state).toBe('refreshing');
     expect(runtimeFactory).not.toHaveBeenCalled();
     discovery.reject(new Error('worker timeout'));
+    await studio.shutdown();
     await new Promise(resolve => setImmediate(resolve));
     expect(studio.runtimeRegistry.snapshot()).toEqual(expect.objectContaining({
       refresh_state: 'error',

@@ -37,7 +37,7 @@ function isNodeAbiMismatch(error) {
     || /module was compiled against a different Node\.js version/i.test(message);
 }
 
-function loadExternalNodePty(options = {}) {
+function inspectExternalNodePtyMetadata(options = {}) {
   const location = externalNodePtyLocation(options);
   const base = {
     ...location,
@@ -96,10 +96,16 @@ function loadExternalNodePty(options = {}) {
     };
   }
 
+  return { ...withVersion, available: true, reason: '' };
+}
+
+function loadExternalNodePty(options = {}) {
+  const withVersion = inspectExternalNodePtyMetadata(options);
+  if (!withVersion.available) return withVersion;
   try {
     const nodePty = options.loadModule
-      ? options.loadModule(location.packagePath)
-      : require(location.packagePath);
+      ? options.loadModule(withVersion.packagePath)
+      : require(withVersion.packagePath);
     if (!nodePty || typeof nodePty.spawn !== 'function') {
       return {
         ...withVersion,
@@ -152,6 +158,7 @@ module.exports = {
   detectLegacyEmbeddedNodePty,
   externalNodePtyInstallCommand,
   externalNodePtyLocation,
+  inspectExternalNodePtyMetadata,
   isNodeAbiMismatch,
   loadExternalNodePty,
   SUPPORTED_NODE_PTY_VERSION,

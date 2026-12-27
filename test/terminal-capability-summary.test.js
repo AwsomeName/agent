@@ -44,7 +44,20 @@ describe('buildTerminalCapability', () => {
     expect(cap.remediation_command).toMatch(/^chmod \+x '.*spawn-helper'$/);
   });
 
+  test('uses the probed bundled helper path ahead of the external prefix', () => {
+    const helperPath = '/opt/Agent copy/src/vendor/node-pty/prebuilds/darwin-arm64/spawn-helper';
+    const cap = buildTerminalCapability({
+      platformLimited: false, platform: 'darwin', location, helperPath,
+      reason: 'node_pty_spawn_helper_not_executable',
+    });
+    expect(cap.remediation_command).toBe(`chmod +x '${helperPath}'`);
+  });
+
   test.each([
+    ['node_pty_bundled_platform_unsupported', 'install'],
+    ['node_pty_bundled_load_failed:ERR_DLOPEN_FAILED', 'install'],
+    ['node_pty_bundled_abi_mismatch', 'install'],
+    ['node_pty_bundled_api_invalid', 'install'],
     ['node_pty_external_abi_mismatch', 'reinstall'],
     ['node_pty_external_version_unsupported', 'install'],
     ['node_pty_external_load_failed:ERR_DLOPEN_FAILED', 'reinstall'],

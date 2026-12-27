@@ -5,7 +5,10 @@ const { spawn } = require('child_process');
 const { workspaceID } = require('../src/workspace-discovery');
 const { WorkspacePtyManager } = require('../src/workspace-pty-manager');
 
-const TEST_NODE_PTY_MODULE = path.resolve(__dirname, '../node_modules/node-pty');
+const bundled = require('../src/bundled-node-pty').loadBundledNodePty();
+const TEST_NODE_PTY_MODULE = bundled.available
+  ? bundled.packagePath
+  : path.resolve(__dirname, '../node_modules/node-pty');
 const testNodePty = fs.existsSync(path.join(TEST_NODE_PTY_MODULE, 'package.json'))
   ? require(TEST_NODE_PTY_MODULE)
   : null;

@@ -6,6 +6,8 @@ const { resolveRemoteWorkspace } = require('./workspace-discovery');
 const logUploader = require('./log-uploader');
 
 const PTY_PROTOCOL_VERSION = 1;
+// A request-local transport cannot be supplied by an inbound IM payload.
+const LOCAL_REPLY = Symbol('localPtyReply');
 const DEFAULT_KEEPALIVE_INTERVAL_MS = 30_000;
 const DEFAULT_LEASE_TIMEOUT_MS = 90_000;
 const DEFAULT_IDLE_TIMEOUT_MS = 30 * 60_000;
@@ -356,7 +358,8 @@ class WorkspacePtyManager {
     };
   }
 
-  async handle(from, data = {}) {
+  async handle(from, data = {}, reply) {
+    if (reply) data = { ...data, [LOCAL_REPLY]: reply };
     switch (data.cc_type) {
       case 'terminal_pty_open':
         return this._handleOpen(from, data);
@@ -419,6 +422,11 @@ class WorkspacePtyManager {
       trace_id: data.trace_id || '',
       ...payload,
     };
+    if (data[LOCAL_REPLY]) {
+      data[LOCAL_REPLY](ccType, message);
+      normalizedCallbacks.onSent?.();
+      return true;
+    }
     const options = {
       key: this._responseKey(data.terminal_id),
       onSent: normalizedCallbacks.onSent,
@@ -526,6 +534,9 @@ class WorkspacePtyManager {
 
   _emitAsyncError(entry, data, code, message) {
     const from = data._from || '';
+    if (data[LOCAL_REPLY]) {
+      return this._directError(from, 'terminal_pty_error', data, code, message);
+    }
     const terminalID = data.terminal_id || '';
     const ownedEntry = entry?.ownerClientID === from ? entry : null;
     const tombstone = !ownedEntry ? this._tombstones.get(terminalID) : null;
@@ -916,6 +927,9 @@ class WorkspacePtyManager {
       this._emitAsyncError(null, data, access.code, access.message);
       return true;
     }
+    if (data[LOCAL_REPLY] && data.input_seq === undefined) {
+      data.input_seq = (access.entry?.lastInputSeq || 0) + 1;
+    }
     if (!validIdentifier(data.trace_id)
         || !validIdentifier(data.terminal_id)
         || !Number.isSafeInteger(data.input_seq)
@@ -936,7 +950,10 @@ class WorkspacePtyManager {
       return true;
     }
     const entry = access.entry;
-    if (data.input_seq <= entry.lastInputSeq) return true;
+    if (data.input_seq <= entry.lastInputSeq) {
+      data[LOCAL_REPLY]?.('terminal_pty_input_response', { input_seq: data.input_seq, duplicate: true });
+      return true;
+    }
     const bytes = byteLength(data.data);
     if (entry.inputQueue.length >= this.maxInputQueueItems
         || entry.inputQueueBytes + bytes > this.maxInputQueueBytes) {
@@ -957,6 +974,7 @@ class WorkspacePtyManager {
     });
     entry.inputQueueBytes += bytes;
     this._scheduleInputDrain(entry);
+    data[LOCAL_REPLY]?.('terminal_pty_input_response', { input_seq: data.input_seq });
     return true;
   }
 
@@ -1182,6 +1200,7 @@ class WorkspacePtyManager {
       return true;
     }
     access.entry.leaseExpiresAt = this.now() + this.leaseTimeoutMs;
+    data[LOCAL_REPLY]?.('terminal_pty_keepalive_response', { lease_timeout_ms: this.leaseTimeoutMs });
     return true;
   }
 
@@ -1195,6 +1214,9 @@ class WorkspacePtyManager {
         access.code,
         access.message
       );
+    }
+    if (data[LOCAL_REPLY] && data.last_terminal_seq === undefined) {
+      data.last_terminal_seq = access.entry?.terminalSeq || 0;
     }
     if (!validRequestCorrelation(data)
         || !validIdentifier(data.terminal_id)
@@ -1287,9 +1309,9 @@ class WorkspacePtyManager {
         || entry.attachInProgress !== attach) {
       return;
     }
-    const next = entry.replay.find(item => item.payload.terminal_seq > attach.cursor);
-    if (next) {
+    for (const next of entry.replay) {
       const nextSeq = next.payload.terminal_seq;
+      if (nextSeq <= attach.cursor) continue;
       if (nextSeq > attach.cursor + 1) {
         if (!attach.deliveredAny) {
           attach.replayTruncated = true;
@@ -1306,6 +1328,14 @@ class WorkspacePtyManager {
         }
       }
       if (attach.replayFromSeq === null) attach.replayFromSeq = nextSeq;
+      // Local callers collect the bounded replay synchronously, so no other
+      // subscriber sees it and live delivery resumes in the same turn.
+      if (attach.data[LOCAL_REPLY]) {
+        attach.data[LOCAL_REPLY](next.ccType, { ...next.payload, replay: true });
+        attach.cursor = nextSeq;
+        attach.deliveredAny = true;
+        continue;
+      }
       const accepted = this._queueMessage(attach.from, next.ccType, {
         ...next.payload,
         replay: true,
@@ -1671,5 +1701,6 @@ class WorkspacePtyManager {
 module.exports = {
   WorkspacePtyManager,
   PTY_PROTOCOL_VERSION,
+  validPtyIdentifier: validIdentifier,
   splitUtf8,
 };

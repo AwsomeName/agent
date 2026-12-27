@@ -30,6 +30,60 @@ describe('read-only PTY doctor', () => {
     fs.rmSync(prefix, { recursive: true, force: true });
   });
 
+  test('distinguishes the active bundled version from the external installation', async () => {
+    const bundledRoot = path.join(prefix, 'vendor', 'node-pty');
+    const report = await collectPtyDiagnostic({
+      npmPrefix: prefix, bundledRoot, platformLimited: false,
+      probeNodePtySupport: async () => ({ available: true, bundled: true, installedVersion: '1.2.0-beta.15' }),
+    });
+    expect(report).toMatchObject({
+      pty_source: 'bundled',
+      bundled_node_pty_version: '1.2.0-beta.15',
+      bundled_node_pty_path: bundledRoot,
+      bundled_node_pty_reason: '',
+      active_node_pty_version: '1.2.0-beta.15',
+      installed_node_pty_version: '',
+      terminal_workspace_pty: true,
+      remediation_command: '',
+      terminal_capability: { level: 'pty' },
+    });
+  });
+
+  test('reports the bundled failure even when external PTY works', async () => {
+    const report = await collectPtyDiagnostic({
+      npmPrefix: prefix,
+      probeNodePtySupport: async () => ({
+        available: true, bundled: false, installedVersion: '1.1.0',
+        bundledReason: 'node_pty_spawn_failed:EIO',
+      }),
+    });
+    expect(report).toMatchObject({
+      pty_source: 'external', active_node_pty_version: '1.1.0',
+      bundled_node_pty_reason: 'node_pty_spawn_failed:EIO',
+      terminal_workspace_pty_reason: '', remediation_command: '',
+    });
+  });
+
+  test('points both remediation commands at the failing bundled helper', async () => {
+    const helperPath = path.join(prefix, 'Agent copy', 'prebuilds', 'darwin-arm64', 'spawn-helper');
+    const reason = 'node_pty_spawn_helper_not_executable';
+    const report = await collectPtyDiagnostic({
+      npmPrefix: prefix, platformLimited: false, platform: 'darwin',
+      probeNodePtySupport: async () => ({
+        available: false, reason, bundledReason: reason, helperPath,
+      }),
+    });
+    expect(report).toMatchObject({
+      pty_source: 'none', active_node_pty_version: '',
+      bundled_node_pty_reason: reason, terminal_workspace_pty_reason: reason,
+      remediation_command: `chmod +x '${helperPath}'`,
+      terminal_capability: {
+        remediation_kind: 'fix_permissions',
+        remediation_command: `chmod +x '${helperPath}'`,
+      },
+    });
+  });
+
   test('reports the exact external path and actionable missing-package command', async () => {
     const report = await collectPtyDiagnostic({
       npmPrefix: prefix,

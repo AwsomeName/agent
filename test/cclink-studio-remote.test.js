@@ -38,6 +38,9 @@ describe('CCLink Studio Remote protocol facade', () => {
       workspaceRoot: root,
       allowMockToken: true,
       autoRefresh: false,
+      // Capability and metadata requests trigger discovery even with autoRefresh off.
+      // Keep these protocol tests independent of local runtime executables.
+      utilityWorkerSupervisor: { run: async () => [] },
     });
     principal = runtime.authenticate(mockToken(root), { allowMockToken: true });
   });
@@ -75,6 +78,7 @@ describe('CCLink Studio Remote protocol facade', () => {
     const probeNodePtySupport = jest.fn(async () => ({ available: false, reason: 'node_pty_external_not_installed' }));
     const rt = new CCLinkStudioRemoteRuntime({
       workspaceRoot: root, allowMockToken: true, autoRefresh: false, probeNodePtySupport,
+      runtimeRegistry: runtime.runtimeRegistry,
     });
     const p = rt.authenticate(mockToken(root), { allowMockToken: true });
 
@@ -97,9 +101,22 @@ describe('CCLink Studio Remote protocol facade', () => {
       .toBe('command_only');
   });
 
+  test('caches the failing helper path for remote permission repair', async () => {
+    const helperPath = path.join(root, 'vendor', 'node-pty', 'prebuilds', 'darwin-arm64', 'spawn-helper');
+    const rt = new CCLinkStudioRemoteRuntime({
+      workspaceRoot: root, autoRefresh: false,
+      probeNodePtySupport: async () => ({
+        available: false, reason: 'node_pty_spawn_helper_not_executable', helperPath,
+      }),
+    });
+    await rt.refreshTerminalProbe();
+    expect(rt.terminalCapability().remediation_command).toBe(`chmod +x '${helperPath}'`);
+  });
+
   test('reports pty level once the probe succeeds and none on native Windows profile', async () => {
     const ok = new CCLinkStudioRemoteRuntime({
       workspaceRoot: root, allowMockToken: true, autoRefresh: false,
+      runtimeRegistry: runtime.runtimeRegistry,
       probeNodePtySupport: async () => ({ available: true, reason: '' }),
     });
     const p = ok.authenticate(mockToken(root), { allowMockToken: true });
@@ -675,6 +692,7 @@ describe('CCLink Studio Remote protocol facade', () => {
       },
     });
     const slowRuntime = new CCLinkStudioRemoteRuntime({
+      runtimeRegistry: runtime.runtimeRegistry,
       autoRefresh: false,
       workspaceRoot: root,
       allowMockToken: true,

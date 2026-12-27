@@ -4,6 +4,9 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const { WebSocket } = require('ws');
+const { WorkspacePtyManager, PTY_PROTOCOL_VERSION, validPtyIdentifier } = require('./workspace-pty-manager');
+const { workspaceID } = require('./workspace-discovery');
+const { PTY_API, PTY_ROUTES, ptyError, ptyEvent, StudioPtyTransport } = require('./studio-pty-transport');
 const { TerminalBridge } = require('./terminal-bridge');
 const { probeNodePtySupport } = require('./terminal-capabilities');
 const { buildTerminalCapability } = require('./terminal-capability-summary');
@@ -232,6 +235,11 @@ class CCLinkStudioRemoteRuntime {
     this.agentID = options.agentID || process.env.CHATCC_AGENT_ID || os.hostname();
     this.verbose = !!options.verboseProtocolLog;
     this._fs = options.fsPromises || fs.promises;
+    this.ptyTransport = new StudioPtyTransport();
+    // An injected manager is dedicated to this runtime, including its
+    // transport and shutdown. Keep its pairing and workspace policies.
+    this.workspacePtyManager = options.workspacePtyManager || null;
+    if (this.workspacePtyManager) this.workspacePtyManager.imClient = this.ptyTransport;
     this.utilityWorkerSupervisor = options.utilityWorkerSupervisor || null;
     this.ownsUtilityWorkerSupervisor = !options.utilityWorkerSupervisor;
     this.runtimeDiscoveryTimeoutMs = Number(options.runtimeDiscoveryTimeoutMs || 15000);
@@ -319,6 +327,8 @@ class CCLinkStudioRemoteRuntime {
     return okEnvelope(traceID, {
       capabilities,
       terminal_capability: terminal,
+      pty_api: PTY_API,
+      terminal_pty_api: PTY_API,
       model_usage: this.usageStore.capability(),
       capability_list: Object.keys(capabilities).filter(key => capabilities[key]),
       event_types: REMOTE_EVENT_TYPES,
@@ -351,6 +361,8 @@ class CCLinkStudioRemoteRuntime {
       error_codes: Object.values(REMOTE_ERROR_CODES),
       event_types: REMOTE_EVENT_TYPES,
       terminal_capability: this.terminalCapability(),
+      pty_api: PTY_API,
+      terminal_pty_api: PTY_API,
     };
     return okEnvelope(traceID, {
       server_meta: {
@@ -410,15 +422,28 @@ class CCLinkStudioRemoteRuntime {
   // Until the first probe completes the level is command_only with a pending
   // reason, never an optimistic package-load-only "pty".
   terminalCapability() {
+    const manager = this.workspacePtyManager?.capability();
     const probe = this._ptyProbe || { available: false, reason: 'node_pty_probe_pending' };
-    return buildTerminalCapability({ ptyAvailable: probe.available, reason: probe.reason });
+    return buildTerminalCapability({
+      ptyAvailable: manager?.terminal_workspace_pty ?? probe.available,
+      reason: manager?.terminal_workspace_pty_reason ?? probe.reason,
+      helperPath: probe.helperPath,
+    });
   }
 
   refreshTerminalProbe() {
+    if (this.options.workspacePtyManager) return this.workspacePtyManager.ready();
     if (!this._ptyProbePromise) {
       this._ptyProbePromise = Promise.resolve()
         .then(() => (this.options.probeNodePtySupport || probeNodePtySupport)())
-        .then(result => { this._ptyProbe = { available: !!result.available, reason: result.reason || '' }; })
+        .then(result => {
+          this._ptyProbe = {
+            available: !!result.available,
+            module: result.available ? result.module : null,
+            reason: result.reason || '',
+            helperPath: result.helperPath,
+          };
+        })
         .catch(error => { this._ptyProbe = { available: false, reason: `node_pty_probe_failed:${error?.code || 'UNKNOWN'}` }; })
         .finally(() => { this._ptyProbePromise = null; });
     }
@@ -774,6 +799,140 @@ class CCLinkStudioRemoteRuntime {
     }
   }
 
+  async getWorkspacePtyManager() {
+    if (this._shutdownPromise) throw ptyError('TERMINAL_PTY_UNAVAILABLE', 'Runtime closed');
+    if (!this.workspacePtyManager) {
+      if (!this._ptyProbe || this._ptyProbePromise) await this.refreshTerminalProbe();
+      const root = await realpathMaybe(this._fs, this.workspaceRoot);
+      if (!root || !this._ptyProbe.available || !this._ptyProbe.module) {
+        throw ptyError('TERMINAL_PTY_UNAVAILABLE', this._ptyProbe.reason || 'Workspace PTY unavailable');
+      }
+      if (!this._shutdownPromise && !this.workspacePtyManager) {
+        this.workspacePtyManager = new WorkspacePtyManager({
+          agentID: this.agentID,
+          imClient: this.ptyTransport,
+          // Studio authenticates each operation with a scoped token instead
+          // of maintaining an IM pairing registry.
+          pairedClientIDs: { has: id => typeof id === 'string' && !!id },
+          workspaceDiscoveryOptions: { homeDir: root, allowConfigured: false, fsPromises: this._fs },
+          ptyModule: this._ptyProbe.module,
+        });
+      }
+    }
+    return this.workspacePtyManager;
+  }
+
+  async terminalPty(action, body, principal, traceID, stream) {
+    requireScope(principal, 'terminal:pty');
+    const clientId = principal.clientId;
+    if (typeof clientId !== 'string' || !clientId.trim()
+        || (principal.claims && !principal.claims.client_id && !principal.claims.sub)) {
+      throw ptyError('TERMINAL_FORBIDDEN', 'A client identity is required');
+    }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      throw ptyError('TERMINAL_INVALID_REQUEST', 'Expected a JSON object');
+    }
+    const events = action === 'events';
+    if (events && !stream) {
+      throw new RemoteProtocolError(REMOTE_ERROR_CODES.BAD_REQUEST, 'Accept: text/event-stream required', {}, 406);
+    }
+    const id = action === 'open' ? body.terminal_id ?? crypto.randomUUID() : body.terminal_id;
+    if (!(events && id === undefined) && !validPtyIdentifier(id)) {
+      throw ptyError('TERMINAL_INVALID_REQUEST', 'Invalid terminal_id');
+    }
+    const data = {
+      cc_type: `terminal_pty_${action}`,
+      request_id: body.request_id || crypto.randomUUID(),
+      trace_id: traceId(traceID),
+      terminal_id: id,
+    };
+    if (action === 'open') {
+      const cwd = body.cwd ?? body.path ?? this.workspaceRoot;
+      if (typeof cwd !== 'string' || !cwd.trim() || cwd.includes('\0')) {
+        throw ptyError('TERMINAL_INVALID_REQUEST', 'Invalid terminal cwd');
+      }
+      const decision = await this.assertPath(principal, path.resolve(this.workspaceRoot, cwd), { operation: 'terminal_cwd' });
+      const root = await realpathMaybe(this._fs, this.workspaceRoot);
+      if (!isInside(decision.resolved_path, root)) {
+        throw new RemoteProtocolError(REMOTE_ERROR_CODES.PATH_DENIED, 'Terminal cwd outside workspace', {}, 403);
+      }
+      if (!(await this._fs.stat(decision.resolved_path)).isDirectory()) {
+        throw ptyError('WORKSPACE_NOT_DIRECTORY', 'Terminal cwd is not a directory');
+      }
+      data.workspace_path = decision.resolved_path;
+      data.workspace_id = workspaceID(data.workspace_path);
+      data.agent_id = this.agentID;
+      data.pty_protocol_version = body.pty_protocol_version ?? PTY_PROTOCOL_VERSION;
+      data.cols = body.cols ?? 80;
+      data.rows = body.rows ?? 24;
+    } else if (action === 'attach' || events) {
+      data.cc_type = 'terminal_pty_attach';
+      const cursor = body.after_seq ?? body.last_seq ?? body.last_terminal_seq;
+      if (cursor !== undefined) {
+        if (!id || !['number', 'string'].includes(typeof cursor)
+            || !/^[0-9]+$/.test(String(cursor)) || !Number.isSafeInteger(Number(cursor))) {
+          throw ptyError('TERMINAL_INVALID_REQUEST', 'Replay requires terminal_id and a nonnegative sequence');
+        }
+        data.last_terminal_seq = Number(cursor);
+      } else if (!events) data.last_terminal_seq = 0;
+    } else if (action === 'input') {
+      data.data = body.data;
+      data.input_seq = body.input_seq;
+    } else if (action === 'resize') {
+      data.cols = body.cols;
+      data.rows = body.rows;
+    } else if (action === 'signal') {
+      if (!['SIGINT', 'SIGTERM'].includes(body.signal)) {
+        throw ptyError('TERMINAL_INVALID_REQUEST', 'Expected SIGINT or SIGTERM');
+      }
+      data.cc_type = body.signal === 'SIGINT' ? 'terminal_pty_interrupt' : 'terminal_pty_close';
+    }
+
+    const manager = await this.getWorkspacePtyManager();
+    const capability = await manager?.ready();
+    if (this._shutdownPromise || !capability?.terminal_workspace_pty) {
+      throw ptyError('TERMINAL_PTY_UNAVAILABLE', capability?.terminal_workspace_pty_reason || 'Runtime closed');
+    }
+    if (events && !id) {
+      this.ptyTransport.subscribe(stream, principal, okEnvelope(data.trace_id), []);
+      return;
+    }
+    let response;
+    const replay = [];
+    await manager.handle(clientId, data, (type, payload) => {
+      if (payload.replay) {
+        replay.push(ptyEvent(type, payload));
+        return;
+      }
+      if (payload.status === 'error') {
+        response = ptyError(payload.code, payload.message);
+        return;
+      }
+      response = okEnvelope(data.trace_id, {
+        status: 'ok', request_id: data.request_id, terminal_id: id, session_id: id, ...payload,
+      });
+      if (events) this.ptyTransport.subscribe(stream, principal, response, replay);
+      else if (action === 'attach') response.events = replay;
+    });
+    if (response instanceof RemoteProtocolError) throw response;
+    if (!response) throw ptyError('TERMINAL_DELIVERY_RETRY_REQUIRED', 'No PTY acknowledgement');
+    return response;
+  }
+
+  shutdown() {
+    if (!this._shutdownPromise) {
+      this.ptyTransport.close();
+      this._shutdownPromise = Promise.all([
+        this.workspacePtyManager?.shutdown(), this._ptyProbePromise,
+      ]).then(() => {});
+    }
+    return this._shutdownPromise;
+  }
+
+  close() {
+    return this.shutdown();
+  }
+
   async runTerminalCommand(principal, body = {}, traceID, onEvent = null) {
     requireScope(principal, body.pty === true || body.advanced_mode === true ? 'terminal:pty' : 'terminal:exec');
     const cwdDecision = await this.assertPath(principal, body.cwd || body.path || this.workspaceRoot, { operation: 'terminal_cwd' });
@@ -895,7 +1054,10 @@ class CCLinkStudioRemoteRuntime {
     });
   }
 
-  async handleAction(action, body = {}, principal, traceID) {
+  async handleAction(action, body = {}, principal, traceID, stream) {
+    if (Object.values(PTY_ROUTES).includes(action)) {
+      return this.terminalPty(action.slice('terminal.pty.'.length), body, principal, traceID, stream);
+    }
     switch (action) {
       case 'usage.sync': {
         requireScope(principal, 'usage:read');
@@ -1060,6 +1222,7 @@ function writeSseEvent(res, eventType, payload) {
 
 function routeToAction(method, pathname) {
   const routes = {
+    ...PTY_ROUTES,
     'GET /cclink-studio/v1/server_meta': 'server_meta',
     'GET /cclink-studio/v1/capabilities': 'capability_probe',
     'POST /cclink-studio/v1/protocol/check': 'protocol_check',
@@ -1103,8 +1266,20 @@ function createCCLinkStudioRemoteServer(options = {}) {
       body = req.method === 'GET'
         ? Object.fromEntries(url.searchParams.entries())
         : await parseJsonBody(req);
-      const token = tokenFromHttpRequest(req, options) || body.remote_session_token || body.token || '';
+      const token = tokenFromHttpRequest(req, options) || body?.remote_session_token || body?.token || '';
       const principal = runtime.authenticate(token, options);
+      if (action === 'terminal.pty.events') {
+        const acceptsSse = String(req.headers.accept || '').split(',').some(item =>
+          /^text\/event-stream\s*(;|$)/i.test(item.trim()) && !/;\s*q=0(?:\.0*)?\s*(;|$)/i.test(item)
+        );
+        const stream = acceptsSse ? {
+          req, res,
+          start: () => startSse(res, traceID),
+          write: event => writeSseEvent(res, event.type, event),
+        } : null;
+        await runtime.handleAction(action, body, principal, traceID, stream);
+        return;
+      }
       if (action === 'runtime.session' && String(req.headers.accept || '').includes('text/event-stream')) {
         const result = await runtime.runRuntimeSession(principal, body, traceID, async (event) => {
           if (sseTerminalSent) return;
@@ -1152,8 +1327,8 @@ function createCCLinkStudioRemoteServer(options = {}) {
     } catch (error) {
       const status = error instanceof RemoteProtocolError ? error.status : 500;
       const payload = errorEnvelope(traceID, error, {
-        request_id: body.request_id || '',
-        session_id: body.session_id || '',
+        request_id: body?.request_id || '',
+        session_id: body?.session_id || '',
         final: true,
       });
       if (!res.headersSent) {
@@ -1167,6 +1342,12 @@ function createCCLinkStudioRemoteServer(options = {}) {
       if (!res.writableEnded && !res.destroyed) res.end();
     }
   });
+  // Waiting for the server's close event would deadlock on active SSE requests.
+  const close = server.close.bind(server);
+  server.close = callback => {
+    const stopped = Promise.resolve(runtime.shutdown?.());
+    return close(error => stopped.then(() => callback?.(error), failure => callback?.(failure)));
+  };
   return { server, runtime };
 }
 
@@ -1176,6 +1357,7 @@ function connectCCLinkStudioRemoteWebSocket(options = {}) {
   const ws = new WebSocket(options.connectUrl, {
     headers: options.devToken ? { authorization: `Bearer ${options.devToken}` } : undefined,
   });
+  if (!options.runtime) ws.once('close', () => runtime.shutdown());
   ws.on('open', () => {
     ws.send(JSON.stringify({
       type: 'agent_hello',
