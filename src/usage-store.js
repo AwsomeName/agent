@@ -47,12 +47,40 @@ class UsageStore {
   }
 
   _locked(fn) {
-    return withStateFileLock(this.dir, () => { this._refresh(); return fn(); }, { timeoutMs: 200, logger: { warn() {} } });
+    // Only live writers need to see the atomic lock publications. The journal
+    // itself (including its initial directory entry) is always fsynced.
+    return withStateFileLock(this.dir, () => { this._refresh(); return fn(); }, {
+      timeoutMs: 200, pollMs: 1, syncParticipants: false, logger: { warn() {} },
+    });
+  }
+
+  _applyEntry(entry) {
+    const { record } = entry;
+    const current = this.records.get(record.record_id);
+    if (record.revision !== (current?.record.revision || 0) + 1) throw usageError('USAGE_JOURNAL_CORRUPT');
+    if (current?.record.data_source === 'runtime_lifecycle' && current.record.status === 'running') this.unsettled--;
+    if (record.data_source === 'runtime_lifecycle' && record.status === 'running') this.unsettled++;
+    this.entries.push(entry);
+    this.records.set(record.record_id, entry);
+  }
+
+  _journalSize() {
+    let stat;
+    try { stat = fs.statSync(this.file); }
+    catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      if (this.identity) throw usageError('USAGE_HISTORY_MISSING');
+      return null;
+    }
+    const inode = `${stat.dev}:${stat.ino}`;
+    if (this.inode && (inode !== this.inode || stat.size < this.offset)) throw usageError('USAGE_HISTORY_REPLACED');
+    this.inode = inode;
+    return stat.size;
   }
 
   _refresh() {
-    if (!fs.existsSync(this.file)) {
-      if (this.identity) throw usageError('USAGE_HISTORY_MISSING');
+    let size = this._journalSize();
+    if (size === null) {
       const header = { version: 1, source_id: crypto.randomUUID(), created_at: new Date().toISOString() };
       const tmp = path.join(this.dir, `.init-${crypto.randomUUID()}`);
       let fd;
@@ -63,21 +91,21 @@ class UsageStore {
       } finally { if (fd !== undefined) fs.closeSync(fd); }
       fs.renameSync(tmp, this.file);
       syncDir(this.dir);
+      size = this._journalSize();
     }
-    const stat = fs.statSync(this.file);
-    const inode = `${stat.dev}:${stat.ino}`;
-    if (this.inode && (inode !== this.inode || stat.size < this.offset)) throw usageError('USAGE_HISTORY_REPLACED');
-    this.inode = inode;
+    if (!size) throw usageError('USAGE_JOURNAL_CORRUPT');
+    if (size === this.offset) return;
     const fd = fs.openSync(this.file, 'r');
     let pending = Buffer.alloc(0);
     let position = this.offset;
     try {
-      while (position < stat.size) {
-        const buf = Buffer.alloc(Math.min(65536, stat.size - position));
+      while (position < size) {
+        const buf = Buffer.alloc(Math.min(65536, size - position));
         const read = fs.readSync(fd, buf, 0, buf.length, position);
         if (!read) throw usageError('USAGE_JOURNAL_CORRUPT');
         position += read;
-        pending = Buffer.concat([pending, buf.subarray(0, read)]);
+        const chunk = buf.subarray(0, read);
+        pending = pending.length ? Buffer.concat([pending, chunk]) : chunk;
         let end;
         while ((end = pending.indexOf(10)) >= 0) {
           const line = pending.subarray(0, end);
@@ -92,12 +120,7 @@ class UsageStore {
             const prev = this.entries[this.entries.length - 1]?.checksum || hash(stable(this.identity));
             if (payload.sequence !== this.entries.length + 1 || payload.previous !== prev || hash(stable(payload)) !== checksum
                 || payload.record?.source_id !== this.identity.source_id) throw usageError('USAGE_JOURNAL_CORRUPT');
-            const current = this.records.get(payload.record.record_id);
-            if (payload.record.revision !== (current?.record.revision || 0) + 1) throw usageError('USAGE_JOURNAL_CORRUPT');
-            if (current?.record.data_source === 'runtime_lifecycle' && current.record.status === 'running') this.unsettled--;
-            if (payload.record.data_source === 'runtime_lifecycle' && payload.record.status === 'running') this.unsettled++;
-            this.entries.push(entry);
-            this.records.set(payload.record.record_id, entry);
+            this._applyEntry(entry);
           }
           this.offset += end + 1;
           pending = pending.subarray(end + 1);
@@ -115,23 +138,40 @@ class UsageStore {
       return this._locked(() => {
         const previous = this.records.get(recordID);
         const old = previous?.record || null;
-        const value = build(old ? JSON.parse(JSON.stringify(old)) : null);
-        if (!value) return old;
+        const oldJSON = JSON.stringify(old);
+        const value = build(JSON.parse(oldJSON));
+        if (!value) return JSON.parse(oldJSON);
         const { source_id, record_id, revision, sequence, updated_at, ...fields } = value;
         const { source_id: s, record_id: r, revision: v, sequence: q, updated_at: u, ...oldFields } = old || {};
-        if (old && stable(fields) === stable(oldFields)) return old;
         const next = { ...fields, schema_version: 1, source_id: this.identity.source_id, record_id: recordID, updated_at: new Date().toISOString(),
           revision: (old?.revision || 0) + 1, sequence: this.entries.length + 1 };
-        const payload = { sequence: next.sequence, previous: this.entries[this.entries.length - 1]?.checksum || hash(stable(this.identity)),
-          access: previous?.access || { owner: access.owner || null, project: access.project || null }, record: next };
+        // Snapshot exactly the JSON representation before hashing. Neither the
+        // builder's nested values nor the returned record may alias the ledger.
+        const payload = JSON.parse(JSON.stringify({
+          sequence: next.sequence, previous: this.entries[this.entries.length - 1]?.checksum || hash(stable(this.identity)),
+          access: previous?.access || { owner: access.owner || null, project: access.project || null }, record: next,
+        }));
+        if (payload.record?.source_id !== this.identity.source_id || payload.record.record_id !== recordID
+            || payload.record.sequence !== next.sequence || payload.record.revision !== next.revision) {
+          throw usageError('USAGE_RECORD_INVALID');
+        }
+        // Compare the persisted representation (undefined, dates and NaN can
+        // change during JSON encoding), including on retries after a reopen.
+        if (old) {
+          const { source_id, record_id, revision, sequence, updated_at, ...stored } = payload.record;
+          if (stable(stored) === stable(oldFields)) return JSON.parse(oldJSON);
+        }
         const entry = { ...payload, checksum: hash(stable(payload)) };
         const line = `${JSON.stringify(entry)}\n`;
-        if (Buffer.byteLength(line) > 16384) throw usageError('USAGE_RECORD_TOO_LARGE');
+        const bytes = Buffer.byteLength(line);
+        if (bytes > 16384) throw usageError('USAGE_RECORD_TOO_LARGE');
         const fd = fs.openSync(this.file, 'a', 0o600);
         try { fs.writeFileSync(fd, line); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-        // Replay commits in-memory state only after the durable append succeeded.
-        this._refresh();
-        return next;
+        // Still under the writer lock. Only foreign appends need disk replay.
+        if (this._journalSize() !== this.offset + bytes) throw usageError('USAGE_JOURNAL_CORRUPT');
+        this._applyEntry(entry);
+        this.offset += bytes;
+        return JSON.parse(JSON.stringify(payload.record));
       });
     } catch (e) { this.fault(e.code || 'USAGE_WRITE_FAILED'); return null; }
   }
@@ -164,12 +204,13 @@ class UsageStore {
           const allowed = (!access.owner || entry.access.owner === access.owner)
             && (!access.project || entry.access.project === access.project);
           if (allowed) {
-            const size = Buffer.byteLength(JSON.stringify(entry.record)) + 1;
+            const json = JSON.stringify(entry.record);
+            const size = Buffer.byteLength(json) + 1;
             if (bytes + size > maxBytes) {
               if (!records.length) throw usageError('USAGE_PAGE_TOO_SMALL');
               break;
             }
-            records.push(JSON.parse(JSON.stringify(entry.record)));
+            records.push(JSON.parse(json));
             bytes += size;
           }
           after++;

@@ -140,13 +140,13 @@ function sameFile(io, first, second) {
   }
 }
 
-function writePrivateInode(io, dir, name, state) {
+function writePrivateInode(io, dir, name, state, syncParticipant) {
   const privatePath = path.join(dir, name);
   let fd = null;
   try {
     fd = io.openSync(privatePath, 'wx', 0o600);
     io.writeFileSync(fd, JSON.stringify(state), 'utf8');
-    io.fsyncSync(fd);
+    if (syncParticipant) io.fsyncSync(fd);
     io.closeSync(fd);
     fd = null;
     return privatePath;
@@ -221,6 +221,8 @@ function withStateFileLock(stateDir, callback, options = {}) {
 
   if (!io.existsSync(dir)) io.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const timeoutMs = Math.max(100, Number(options.timeoutMs || 2000));
+  const syncParticipant = options.syncParticipants !== false;
+  const pollMs = Math.max(1, Number(options.pollMs || 10));
   const malformedStaleMs = Math.max(timeoutMs, Number(options.malformedStaleMs || 30000));
   const gcStaleMs = Math.max(
     malformedStaleMs,
@@ -259,7 +261,7 @@ function withStateFileLock(stateDir, callback, options = {}) {
       created_at: new Date().toISOString(),
     };
     participantState = choosingState;
-    writePrivateInode(io, dir, privateName, choosingState);
+    writePrivateInode(io, dir, privateName, choosingState, syncParticipant);
     publishParticipant(io, dir, contenderPath, privatePath);
     published = true;
     options.afterPublishChoosing?.({ contenderPath, token });
@@ -277,7 +279,7 @@ function withStateFileLock(stateDir, callback, options = {}) {
     const ticket = maxTicket + 1;
     readyState = { ...choosingState, choosing: false, ticket };
     participantState = readyState;
-    writePrivateInode(io, dir, privateName, readyState);
+    writePrivateInode(io, dir, privateName, readyState, syncParticipant);
     replaceParticipant(io, contenderPath, privatePath);
 
     while (true) {
@@ -285,7 +287,7 @@ function withStateFileLock(stateDir, callback, options = {}) {
         .some(entry => hasPriority(entry.participant, entry.name, ticket, contenderName));
       if (!blocked) break;
       if (Date.now() - startedAt >= timeoutMs) throw timeoutError();
-      Atomics.wait(sleeper, 0, 0, 10);
+      Atomics.wait(sleeper, 0, 0, pollMs);
     }
 
     // Only the bakery winner may reclaim the retired fixed-path lock. While
@@ -304,7 +306,7 @@ function withStateFileLock(stateDir, callback, options = {}) {
           continue;
         }
         if (Date.now() - startedAt >= timeoutMs) throw timeoutError();
-        Atomics.wait(sleeper, 0, 0, 10);
+        Atomics.wait(sleeper, 0, 0, pollMs);
       }
     }
 
@@ -333,7 +335,7 @@ function withStateFileLock(stateDir, callback, options = {}) {
             ticket: 0,
             released: true,
             released_at: releasedAt,
-          });
+          }, syncParticipant);
           replaceParticipant(io, legacyLockPath, privatePath);
         } catch (error) {
           safeReleaseFailure = releaseError(error);
@@ -346,7 +348,7 @@ function withStateFileLock(stateDir, callback, options = {}) {
           ticket: 0,
           released: true,
           released_at: releasedAt,
-        });
+        }, syncParticipant);
         replaceParticipant(io, contenderPath, privatePath);
       } catch (error) {
         safeReleaseFailure ||= releaseError(error);

@@ -1,5 +1,7 @@
+const fs = require('fs');
+const os = require('os');
 const path = require('path');
-const { EventEmitter } = require('events');
+const { EventEmitter, once } = require('events');
 const { fork } = require('child_process');
 const {
   UtilityWorkerSupervisor,
@@ -234,7 +236,7 @@ describe('UtilityWorkerSupervisor', () => {
         },
       });
       try {
-        await expect(supervisor.run('block', { delay_ms: 500 }, { timeoutMs: 30 }))
+        await expect(supervisor.run('block', {}, { timeoutMs: 30 }))
           .rejects.toMatchObject({ code: 'WORKER_TIMEOUT' });
         const restarted = await supervisor.run('env_snapshot', {
           keys: Object.keys(overrides),
@@ -334,7 +336,7 @@ describe('UtilityWorkerSupervisor', () => {
         },
       });
       try {
-        await expect(supervisor.run('block', { delay_ms: 500 }, { timeoutMs: 30 }))
+        await expect(supervisor.run('block', {}, { timeoutMs: 30 }))
           .rejects.toMatchObject({ code: 'WORKER_TIMEOUT' });
         const restarted = await supervisor.run('env_snapshot', {
           keys: ['NPM_CONFIG_TOKEN_REGISTRY', 'npm_config_registry'],
@@ -355,34 +357,50 @@ describe('UtilityWorkerSupervisor', () => {
   });
 
   test('keeps the parent event loop responsive while the child is synchronously blocked', async () => {
+    const gate = fs.mkdtempSync(path.join(os.tmpdir(), 'utility-block-'));
     const supervisor = createSupervisor();
     try {
-      let timerFired = false;
-      const job = supervisor.run('block', { delay_ms: 250 }, { timeoutMs: 2000 });
-      await new Promise(resolve => setTimeout(() => {
-        timerFired = true;
-        resolve();
-      }, 30));
-
-      expect(timerFired).toBe(true);
+      const job = supervisor.run('block', { gate }, { timeoutMs: 4000 });
+      const [signal] = await Promise.race([once(supervisor.worker, 'message'), job]);
+      expect(signal).toEqual({ type: 'blocking', job_id: supervisor.snapshot().active_job });
+      await new Promise(resolve => setTimeout(resolve, 0));
       expect(supervisor.snapshot().pending_jobs).toBe(1);
-      await expect(job).resolves.toEqual({ kind: 'block', payload: { delay_ms: 250 } });
+      fs.rmdirSync(gate);
+      await expect(job).resolves.toEqual({ kind: 'block', payload: { gate } });
     } finally {
       supervisor.close();
+      fs.rmSync(gate, { recursive: true, force: true });
     }
   });
 
   test('starts a queued job deadline only when that job reaches the worker', async () => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
     const supervisor = createSupervisor();
     try {
-      const first = supervisor.run('block', { delay_ms: 150 }, { timeoutMs: 1000 });
+      const first = supervisor.run('echo', { first: true }, { timeoutMs: 1000 });
       const second = supervisor.run('echo', { queued: true }, { timeoutMs: 30 });
 
-      expect(supervisor.snapshot().queued_jobs).toBe(1);
-      await expect(first).resolves.toEqual({ kind: 'block', payload: { delay_ms: 150 } });
+      // Advance before yielding to IPC. A deadline started at enqueue would expire.
+      jest.advanceTimersByTime(150);
+      expect(supervisor.snapshot()).toMatchObject({ pending_jobs: 2, queued_jobs: 1 });
+      await expect(first).resolves.toEqual({ kind: 'echo', payload: { first: true } });
+      expect(supervisor.snapshot()).toMatchObject({ pending_jobs: 1, queued_jobs: 0 });
+      jest.advanceTimersByTime(29);
       await expect(second).resolves.toEqual({ kind: 'echo', payload: { queued: true } });
+
+      const next = supervisor.run('echo');
+      const timeout = expect(supervisor.run('block', {}, { timeoutMs: 30 }))
+        .rejects.toMatchObject({ code: 'WORKER_TIMEOUT' });
+      jest.advanceTimersByTime(150);
+      await next;
+      jest.advanceTimersByTime(29);
+      expect(supervisor.snapshot().pending_jobs).toBe(1);
+      jest.advanceTimersByTime(1);
+      await timeout;
+      expect(supervisor.snapshot().pending_jobs).toBe(0);
     } finally {
       supervisor.close();
+      jest.useRealTimers();
     }
   });
 
@@ -425,13 +443,17 @@ describe('UtilityWorkerSupervisor', () => {
   test('kills a timed out worker and respawns for the next job', async () => {
     const supervisor = createSupervisor();
     try {
-      await expect(
-        supervisor.run('block', { delay_ms: 500 }, { timeoutMs: 30 })
-      ).rejects.toMatchObject({ code: 'WORKER_TIMEOUT' });
+      const job = supervisor.run('block', {}, { timeoutMs: 30 });
+      const timedOut = supervisor.worker;
+      const exited = once(timedOut, 'exit');
+      await expect(job).rejects.toMatchObject({ code: 'WORKER_TIMEOUT' });
+      await exited;
+      expect(timedOut.killed).toBe(true);
 
       await expect(
         supervisor.run('echo', { value: 42 }, { timeoutMs: 2000 })
       ).resolves.toEqual({ kind: 'echo', payload: { value: 42 } });
+      expect(supervisor.worker).not.toBe(timedOut);
       expect(supervisor.snapshot().restart_count).toBeGreaterThanOrEqual(1);
     } finally {
       supervisor.close();

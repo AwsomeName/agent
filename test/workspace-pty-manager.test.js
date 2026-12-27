@@ -191,6 +191,13 @@ function messages(harness, ccType) {
   return harness.sent.filter(item => item.cc_type === ccType);
 }
 
+function outputReplayBytes(harness, data, terminal_seq) {
+  const { state, reason, ...envelope } = messages(harness, 'terminal_pty_state')[0].payload;
+  return Buffer.byteLength(JSON.stringify({
+    cc_type: 'terminal_pty_output', ...envelope, terminal_seq, data, replay: false,
+  }));
+}
+
 describe('WorkspacePtyManager protocol and isolation', () => {
   afterEach(() => {
     jest.restoreAllMocks();
@@ -243,6 +250,7 @@ describe('WorkspacePtyManager protocol and isolation', () => {
     const harness = createHarness();
     const workspaceLink = `${harness.workspace}-link`;
     fs.symlinkSync(harness.workspace, workspaceLink);
+    tempPaths.push(workspaceLink);
 
     await harness.open({ workspace_path: workspaceLink });
     await harness.open({ request_id: 'open-duplicate', workspace_path: workspaceLink });
@@ -422,47 +430,56 @@ describe('WorkspacePtyManager protocol and isolation', () => {
     await harness.manager.shutdown();
   });
 
-  test('output keeps UTF-8 intact, assigns terminal_seq and attach replays a gap', async () => {
-    const harness = createHarness({ replayMaxBytes: 320 });
-    await harness.open();
-    const proc = harness.ptyModule.processes[0];
-    proc.emitData(`\x1b[32m${'你'.repeat(80)}\x1b[0m`);
-    proc.emitData('tail\r\n');
-    await tick();
-    await tick();
+  describe.each([
+    ['short', 'pty-'],
+    ['long', 'pty-路径-' + 'w'.repeat(120)],
+  ])('%s workspace path', (length, prefix) => {
+    test.each([false, true])('UTF-8 output and ordered attach replay (truncated=%s)', async truncated => {
+      const harness = createHarness({ workspace: tempWorkspace(prefix) });
+      if (length === 'long') expect(harness.canonicalWorkspace.length).toBeGreaterThanOrEqual(120);
+      await harness.open();
+      await tick();
 
-    const output = messages(harness, 'terminal_pty_output');
-    expect(output.length).toBeGreaterThan(0);
-    expect(output.every(item => Buffer.byteLength(item.payload.data, 'utf8') <= 6 * 1024)).toBe(true);
-    expect(output.every(item => Buffer.from(item.payload.data).toString('utf8') === item.payload.data)).toBe(true);
-    const sequences = harness.sent
-      .filter(item => item.payload.terminal_id === 'terminal-a'
-        && item.cc_type.startsWith('terminal_pty_')
-        && Number.isInteger(item.payload.terminal_seq))
-      .map(item => item.payload.terminal_seq);
-    expect(sequences).toEqual([...sequences].sort((a, b) => a - b));
-    expect(new Set(sequences).size).toBe(sequences.length);
+      // The client has seen the opening state. Fit both subsequent events exactly,
+      // or evict just the first output by taking one byte off their combined size.
+      const chunks = ['\x1b[32m' + '你'.repeat(80) + '\x1b[0m', 'tail\r\n'];
+      const sizes = chunks.map((data, i) => outputReplayBytes(harness, data, i + 2));
+      harness.manager.replayMaxBytes = sizes[0] + sizes[1] - (truncated ? 1 : 0);
+      for (const chunk of chunks) harness.ptyModule.processes[0].emitData(chunk);
+      await tick();
 
-    await harness.manager.handle(harness.clientA, {
-      cc_type: 'terminal_pty_attach',
-      request_id: 'attach-1',
-      trace_id: 'trace-attach',
-      terminal_id: 'terminal-a',
-      session_id: harness.sessionID,
-      last_terminal_seq: 0,
+      const output = messages(harness, 'terminal_pty_output').map(item => item.payload);
+      expect(output.map(p => p.data)).toEqual(chunks);
+      for (const { data } of output) {
+        expect(Buffer.byteLength(data)).toBeLessThanOrEqual(6 * 1024);
+        expect(Buffer.from(data).toString('utf8')).toBe(data);
+      }
+      const sequences = harness.sent.filter(item => item.payload.terminal_id === 'terminal-a'
+        && Number.isInteger(item.payload.terminal_seq)).map(item => item.payload.terminal_seq);
+      expect(sequences).toEqual([0, 1, 2, 3]);
+      expect(harness.manager.resourceStatus().replay_bytes).toBe(truncated ? sizes[1] : sizes[0] + sizes[1]);
+
+      await harness.manager.handle(harness.clientA, {
+        cc_type: 'terminal_pty_attach',
+        request_id: 'attach-1',
+        trace_id: 'trace-attach',
+        terminal_id: 'terminal-a',
+        session_id: harness.sessionID,
+        last_terminal_seq: 1,
+      });
+      await tick();
+
+      const attach = messages(harness, 'terminal_pty_attach_response')[0].payload;
+      expect(attach).toMatchObject({
+        request_id: 'attach-1', trace_id: 'trace-attach', status: 'ok',
+        replay_truncated: truncated, replay_from_seq: truncated ? 3 : 2, terminal_seq: 3,
+      });
+      if (truncated) expect(attach.first_available_seq).toBe(3);
+      else expect(attach).not.toHaveProperty('first_available_seq');
+      const replay = messages(harness, 'terminal_pty_output').slice(2).map(item => item.payload);
+      expect(replay).toEqual(output.slice(truncated ? 1 : 0).map(p => ({ ...p, replay: true })));
+      await harness.manager.shutdown();
     });
-    await tick();
-
-    const attach = messages(harness, 'terminal_pty_attach_response')[0].payload;
-    expect(attach).toEqual(expect.objectContaining({
-      request_id: 'attach-1',
-      trace_id: 'trace-attach',
-      status: 'ok',
-      replay_truncated: true,
-      first_available_seq: expect.any(Number),
-    }));
-    expect(messages(harness, 'terminal_pty_output').some(item => item.payload.replay === true)).toBe(true);
-    await harness.manager.shutdown();
   });
 
   test('expired attach is rejected and transport/idle lifecycle reasons close the PTY', async () => {
@@ -655,7 +672,6 @@ describe('WorkspacePtyManager protocol and isolation', () => {
     const firstReplay = deferred();
     let replayBlocked = false;
     const harness = createHarness({
-      replayMaxBytes: 700,
       maxConcurrentSends: 1,
       maxConcurrentEmergencySends: 3,
     });
@@ -663,7 +679,11 @@ describe('WorkspacePtyManager protocol and isolation', () => {
     await tick();
     await tick();
     harness.manager.setTransportConnected(false);
-    harness.ptyModule.processes[0].emitData('replay-data\r\n');
+    const data = 'replay-data\r\n';
+    const overflow = Array.from({ length: 12 }, (_, i) => `overflow-${i}-${'x'.repeat(180)}\r\n`);
+    const last = overflow.length - 1;
+    harness.manager.replayMaxBytes = outputReplayBytes(harness, overflow[last], last + 3);
+    harness.ptyModule.processes[0].emitData(data);
     harness.manager.setTransportConnected(true);
     harness.imClient.sendCustomMessage.mockImplementation(async (_to, ccType, payload) => {
       if (!replayBlocked
@@ -683,9 +703,9 @@ describe('WorkspacePtyManager protocol and isolation', () => {
       last_terminal_seq: 1,
     });
     await tick();
-    for (let index = 0; index < 12; index += 1) {
-      harness.ptyModule.processes[0].emitData(`overflow-${index}-${'x'.repeat(180)}\r\n`);
-    }
+    expect(replayBlocked).toBe(true);
+    for (const chunk of overflow) harness.ptyModule.processes[0].emitData(chunk);
+    expect(harness.manager.resourceStatus().replay_bytes).toBe(harness.manager.replayMaxBytes);
     firstReplay.resolve('sent');
     await tick();
     await tick();
