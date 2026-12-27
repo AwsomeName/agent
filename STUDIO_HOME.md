@@ -19,7 +19,7 @@ CCLink Agent 在用户控制的主机上运行，让已授权的客户端访问�
 - 当前重点：验证 Studio 持久终端在真实客户端断线后的续接、降级提示和 Linux arm64 兼容性。
 - 统计范围：主机端工程验证。设备实装、真人验收和客户端版本分别核实。
 - 精选：AG-001 AG-006 AG-011 AG-016 AG-017 AG-021
-- 版本说明：[0.8.62](package.json) 正在验证。上一版 0.8.61 对应 [v0.8.61](https://github.com/AwsomeName/agent/tree/v0.8.61)。已在 [npm](https://www.npmjs.com/package/chatcc-agent/v/0.8.61) 发布，gitHead 对应 [5f81726](https://github.com/AwsomeName/agent/commit/5f81726db4fe6a87c5ccba627d29173121cdc224)。
+- 版本说明：[chatcc-agent 0.8.62](package.json) 对应 [v0.8.62](https://github.com/AwsomeName/agent/tree/v0.8.62)。已在 [npm](https://www.npmjs.com/package/chatcc-agent/v/0.8.62) 发布，gitHead 对应 [f92fdf1](https://github.com/AwsomeName/agent/commit/f92fdf18d52290cbbf105bd5af06ae603421f31e)。
 - 源码：[AwsomeName/agent](https://github.com/AwsomeName/agent) · main · MIT
 
 ## 研发进度
@@ -78,10 +78,11 @@ CCLink Agent 在用户控制的主机上运行，让已授权的客户端访问�
 | --- | --- | --- | --- | --- |
 | 2026-12-24 | npm | 0.8.60 | 已上线 | [npm 版本](https://www.npmjs.com/package/chatcc-agent/v/0.8.60) |
 | 2026-12-28 | npm | 0.8.61 | 已上线 | [发布工作流](https://github.com/AwsomeName/agent/actions/runs/52133790243) |
+| 2026-12-28 | npm | 0.8.62 | 已上线 | [发布工作流](https://github.com/AwsomeName/agent/actions/runs/52178405713) |
 
 ## 技术架构
 
-- 主机运行 Node.js 与 CommonJS。依赖和命令入口见 [package.json](package.json)，锁定版本见 [npm-shrinkwrap.json](npm-shrinkwrap.json)。[CI](https://github.com/AwsomeName/agent/blob/main/.github/workflows/ci.yml) 在 Ubuntu 配置 Node.js 16、20、22。
+- 主机运行 Node.js 与 CommonJS。依赖和命令入口见 [package.json](package.json)，锁定版本见 [npm-shrinkwrap.json](npm-shrinkwrap.json)。[CI](https://github.com/AwsomeName/agent/blob/v0.8.62/.github/workflows/ci.yml) 在 Ubuntu 配置 Node.js 16、20、22。
 
 - **启动与接入**。[CLI](src/cli.js) 分发用量和[守护进程命令](src/daemon.js)。[主进程](src/index.js) 组合 IM、加密传输、运行时、文件和终端服务。[消息目录](src/agent-message-catalog.js) 与[路由](src/agent-message-router.js) 对接移动端
 - **Studio 远程项目**。[远程服务](src/cclink-studio-remote.js) 通过 `/cclink-studio/v1` 提供能力、协议检查、文件、终端命令、运行时会话和用量接口。[持久终端](PTY_TERMINAL_PLAN.md) 使用 `terminal:pty` 和 `/terminal/pty/*`，独立终端的 `session_id = terminal_id`。通过 `terminal_capability` 和 `pty_api` 发现端点，按客户端隔离，通过 SSE 实时输出并支持 `after_seq` 重放。[文件测试](test/cclink-studio-remote.test.js) 覆盖路径与权限，[终端测试](test/cclink-studio-remote-pty.test.js) 覆盖交互、重连、隔离及回收
@@ -122,6 +123,11 @@ CCLink Agent 在用户控制的主机上运行，让已授权的客户端访问�
 | 2026-12-28 | AG-014 | 通过 | 768 次修订，验证并发顺序、重连去重、隔离、空值和汇总不叠加。 | [负载用例](test/usage-store-performance.test.js) |
 | 2026-12-28 | AG-015 | 通过 | CLI、IM、HTTP 权限、超时、脱敏和订阅与用量分离。 | [集成验证](test/usage-integration.test.js) |
 | 2026-12-28 | AG-024 | 通过 | 两种通道的本地模拟测试通过，未提交真实任务。 | [Studio 控制](test/codexhost-studio.test.js) |
+| 2026-12-28 | AG-024 | 未通过 | 286cdba 在 Ubuntu Node 16 有 6 条 CodexHost 用例超时，Jest 未退出，取消旧运行。 | [首次 CI](https://github.com/AwsomeName/agent/actions/runs/52176898458) |
+| 2026-12-28 | AG-024 | 通过 | 显式关闭收到响应头后的连接，Node 16.20.2 定向复测 103 条通过。真实服务与客户端待验。 | [连接回收](test/codexhost-runtime.test.js) |
+| 2026-12-28 | AG-001 | 通过 | f92fdf1 · macOS arm64 Node 20.20.2，npm run prepublishOnly 通过 121 个套件、2,009 条，退出 0。 | [隔离脚本](scripts/test-isolated.js) |
+| 2026-12-28 | AG-002 | 通过 | 打包与架构检查 16 条通过。Ubuntu Node 16、20、22 的 [分支 CI](https://github.com/AwsomeName/agent/actions/runs/52178035299) 与标签 CI 均通过。 | [标签 CI](https://github.com/AwsomeName/agent/actions/runs/52178405631) |
+| 2026-12-28 | AG-021 | 通过 | Node 24 发布通过。npm latest、gitHead 和 SHA-512 已核对，159 个文件的内容和权限与本地包一致。 | [发布记录](https://github.com/AwsomeName/agent/actions/runs/52178405713) |
 
 ## 未来规划
 
