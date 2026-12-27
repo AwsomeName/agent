@@ -20,6 +20,7 @@ describe('Agent npm release package', () => {
       'SECURITY.md',
       'CONTRIBUTING.md',
       'src/cli.js',
+      'src/subscription-probe.js',
       'src/index.js',
       'src/install.js',
       'src/external-node-pty.js',

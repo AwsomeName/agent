@@ -227,6 +227,7 @@ class CCLinkStudioRemoteRuntime {
   constructor(options = {}) {
     this.options = options;
     this.usageStore = options.usageStore || require('./usage-store').getUsageStore();
+    this.subscriptionProbe = options.subscriptionProbe || require('./subscription-probe').probeSubscriptions;
     this.workspaceRoot = path.resolve(
       options.workspaceRoot
       || process.env.CCLINK_STUDIO_REMOTE_WORKSPACE_ROOT
@@ -321,6 +322,7 @@ class CCLinkStudioRemoteRuntime {
       [REMOTE_CAPABILITIES.TERMINAL_PTY]: terminal.level === 'pty',
       [REMOTE_CAPABILITIES.RUNTIME_PROBE]: true,
       [REMOTE_CAPABILITIES.RUNTIME_SESSION_STREAM]: true,
+      [REMOTE_CAPABILITIES.USAGE_SUBSCRIPTIONS]: true,
       [REMOTE_CAPABILITIES.VERBOSE_PROTOCOL_LOG]: true,
       [REMOTE_CAPABILITIES.PROTOCOL_COMPAT_CHECK]: true,
     };
@@ -341,6 +343,7 @@ class CCLinkStudioRemoteRuntime {
         runtime_probe: 'runtime:probe',
         runtime_session_stream: 'runtime:run',
         model_usage: 'usage:read',
+        [REMOTE_CAPABILITIES.USAGE_SUBSCRIPTIONS]: 'usage:read',
       },
       workspace_roots: this.publicRoots(principal),
       runtime_probe: runtimeReportSummary(runtimes),
@@ -1073,6 +1076,13 @@ class CCLinkStudioRemoteRuntime {
       case 'usage.health':
         requireScope(principal, 'usage:read');
         return okEnvelope(traceID, { model_usage: this.usageStore.capability(), health: this.usageStore.health() });
+      case 'usage.subscriptions':
+        requireScope(principal, 'usage:read');
+        try {
+          return okEnvelope(traceID, await this.subscriptionProbe(body.runtime));
+        } catch {
+          throw new RemoteProtocolError(REMOTE_ERROR_CODES.INTERNAL, 'Subscription probe failed', {}, 500);
+        }
       case 'server_meta': return this.serverMeta(principal, traceID);
       case 'capability_probe': return this.capabilityProbe(principal, traceID);
       case 'protocol_check': return this.protocolCheck(principal, body, traceID);
@@ -1231,6 +1241,7 @@ function routeToAction(method, pathname) {
     'POST /cclink-studio/v1/runtime/session': 'runtime.session',
     'POST /cclink-studio/v1/usage/sync': 'usage.sync',
     'GET /cclink-studio/v1/usage/health': 'usage.health',
+    'GET /cclink-studio/v1/usage/subscriptions': 'usage.subscriptions',
     'POST /cclink-studio/v1/files/tree': 'files.tree',
     'POST /cclink-studio/v1/files/read': 'files.read',
     'POST /cclink-studio/v1/files/write': 'files.write',

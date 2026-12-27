@@ -25,6 +25,7 @@ const USAGE = [
   '  doctor pty           Read-only Terminal (node-pty) diagnostic with fix command',
   '  sessions             Inspect local Agent sessions',
   '  usage <command>      Inspect usage health, sync revisions, or backfill local logs',
+  '  usage subscriptions [--runtime ID] [--json]  Read local plan metadata separately from usage',
   '  runtimes             Inspect runtime discovery',
   '  acp probe kimi       Run an isolated Kimi ACP V1 text probe',
   '  env                  Inspect Agent environment',

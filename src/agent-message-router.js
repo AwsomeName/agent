@@ -108,6 +108,7 @@ function createAgentMessageRouter(options = {}) {
     clientRemoveOptions = {},
     pairingReconcileHandler = null,
     skillProbeHandler = probeSkill,
+    subscriptionProbe = require('./subscription-probe').probeSubscriptions,
     getSkillInventory = null,
     getServerWorkspaceSnapshot = null,
     glmProxyService = null,
@@ -124,6 +125,21 @@ function createAgentMessageRouter(options = {}) {
   const register = (types, handler) => {
     for (const type of types) routeHandlers.set(type, handler);
   };
+
+  register(['usage_subscriptions_request'], async (from, data) => {
+    const correlation = { request_id: data.request_id || '', trace_id: trace.getTraceId() || data.trace_id || '' };
+    const send = payload => imClient.sendCustomMessage(from, 'usage_subscriptions_response', { ...payload, ...correlation });
+    let payload;
+    try {
+      payload = await subscriptionProbe(data.runtime);
+    } catch {
+      payload = { version: 1, ok: false, code: 'USAGE_SUBSCRIPTIONS_FAILED' };
+    }
+    await send(payload).catch(() => send({
+      version: 1, ok: false, code: 'USAGE_SUBSCRIPTIONS_DELIVERY_FAILED',
+    }).catch(() => {}));
+    return true;
+  });
 
   register(['usage_sync_request', 'usage_health_request'], async (from, data) => {
     const response = data.cc_type === 'usage_health_request' ? 'usage_health_response' : 'usage_sync_response';

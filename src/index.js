@@ -847,6 +847,7 @@ async function main() {
   });
   const appMessageRouter = createAgentMessageRouter({
     imClient,
+    subscriptionProbe: require('./subscription-probe').probeSubscriptions,
     bridge,
     sessions,
     runtime: routerRuntime,
