@@ -1059,14 +1059,15 @@ class CCLinkStudioRemoteRuntime {
       }
       this.codexHostTurns.set(key, bridge);
     }
-    let runtimeSessionId = body.runtime_session_id || '';
+    const resumeID = body.runtime_session_id || '';
+    let runtimeSessionId = runtimeID === CODEXHOST_RUNTIME_ID ? '' : resumeID;
     try {
       await bridge.handleUserText(principal.clientId || 'cclink-studio-client', body.prompt || body.content || '', sessionID, {
         cwd: cwdDecision.resolved_path,
         runtime,
-        runtimeSessionId,
-        claudeSessionId: runtimeSessionId,
-        workspaceRestricted: body.workspace_restricted !== false,
+        runtimeSessionId: resumeID,
+        claudeSessionId: resumeID,
+        workspaceRestricted: runtimeID === CODEXHOST_RUNTIME_ID || body.workspace_restricted !== false,
         permissions: body.permissions || null,
         requestId: body.request_id || traceID,
         traceId: traceID,

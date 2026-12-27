@@ -75,7 +75,7 @@ beforeEach(async () => {
   url = 'http://127.0.0.1:' + server.address().port;
 });
 
-function start({ web = true, resume = '', callback = jest.fn() } = {}) {
+function start({ web = true, resume = '', restricted = false, callback = jest.fn() } = {}) {
   const runtime = createRuntime('codexhost', { env: {
     HOME: __dirname,
     ...(web && { CHATCC_CODEXHOST_WEB_URL: url, CHATCC_CODEXHOST_WEB_TOKEN: secret }),
@@ -85,7 +85,7 @@ function start({ web = true, resume = '', callback = jest.fn() } = {}) {
     sendCustomMessage: async (_to, cc_type, payload) => messages.push({ cc_type, ...payload }),
   }, { runtime, pollMs: 15 });
   completion = bridge.handleUserText('owner', 'hello', 'session', {
-    cwd: __dirname, requestId: 'req', runtimeID: 'codexhost', runtimeSessionID: resume,
+    cwd: __dirname, workspaceRestricted: restricted, requestId: 'req', runtimeID: 'codexhost', runtimeSessionID: resume,
     onRuntimeSessionId: callback,
   });
   return completion;
@@ -290,4 +290,76 @@ test('an approval with only persistent grants cannot be accepted as a one-time g
   snapshot = current('completed');
   changed('turn/completed');
   await run;
+});
+
+test('Stop in the admission microtask prevents submission', async () => {
+  const run = start();
+  expect((await bridge.cancelGeneration(route)).ok).toBe(true);
+  await run;
+  expect(calls).toHaveLength(0);
+  expect(sent('stream_end')).toMatchObject([{ final_state: 'cancelled' }]);
+});
+
+test.each([true, false])('restricted resume verifies workspace before mutation (web=%s)', async web => {
+  snapshot.thread.cwd = external.cwd = '/different';
+  await start({ web, restricted: true, resume: threadId });
+  expect(requests('/rpc')).toHaveLength(0);
+  expect(requests('/thread/send')).toHaveLength(0);
+  expect(sent('stream_end')).toMatchObject([{ final_state: 'failed' }]);
+});
+
+test('already completed snapshots need no subsequent notification and omit credentials', async () => {
+  snapshot = current('completed', 'Authorization: Bearer private-value eyJabc.private-marker.signature sk-private-fixture-value');
+  await start();
+  expect(sent('stream_end')[0].exit_code).toBe(0);
+  expect(text()).toContain('[redacted_jwt]');
+});
+
+test('a truncated or credential-bearing approval cannot be decided remotely', async () => {
+  snapshot = current('inProgress', '', ['x'.repeat(1900), 'Bearer private-value'].map((description, requestId) => ({
+    threadId, requestId, request: { method: 'item/commandExecution/requestApproval', params: { turnId, command: 'echo ok' } },
+    interaction: { type: 'approval', description, actions: [{ id: 'accept', effect: 'allowOnce' }] },
+  })));
+  const run = start();
+  await waitFor(() => sent('agent_status').filter(m => m.status === 'needs_input').length >= 3);
+  expect(sent('agent_tool')).toHaveLength(0);
+  snapshot = current('completed');
+  changed('turn/completed');
+  await run;
+});
+
+test('secret async questions stay on the Host', async () => {
+  external.pendingQuestions = [{
+    interactionId: 'pending', turnId, kind: 'requestUserInputAsync',
+    request: { title: 'private-prompt', secret: true },
+  }];
+  const run = start({ web: false });
+  await waitFor(() => sent('agent_status').some(m => m.status === 'needs_input'));
+  expect(sent('user_question')).toHaveLength(0);
+  external.status = 'interrupted';
+  await run;
+});
+
+test('an oversized complete NDJSON line falls back to a current-turn snapshot', async () => {
+  const run = start();
+  await waitFor(() => requests('/snapshot').length);
+  snapshot = current('completed', 'recovered');
+  delta({ delta: 'private-' + 'x'.repeat(1024 * 1024) });
+  await run;
+  expect(text()).toBe('recovered');
+});
+
+test('a split JWT, API key and bearer value remain redacted across deltas', async () => {
+  const run = start();
+  await waitFor(() => requests('/snapshot').length);
+  let value = '';
+  for (const part of ['ey', 'Jabc.private-', 'marker.signature ', 'sk', '-private-key-value ', 'Bear', 'er private-', 'marker done']) {
+    delta({ delta: part, offset: value.length });
+    value += part;
+  }
+  await waitFor(() => text().endsWith('done'));
+  snapshot = current('completed', value);
+  changed('turn/completed');
+  await run;
+  expect(text()).toBe('[redacted_jwt] sk-*** Bearer *** done');
 });

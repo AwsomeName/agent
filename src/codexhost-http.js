@@ -56,8 +56,9 @@ async function* frames(res) {
   for await (const chunk of res) {
     const lines = (pending + chunk).split('\n');
     pending = lines.pop();
-    if (pending.length > 1024 * 1024) throw new Error('Oversized CodexHost frame');
+    if (Buffer.byteLength(pending) > 1024 * 1024) throw new Error('Oversized CodexHost frame');
     for (const line of lines) {
+      if (Buffer.byteLength(line) > 1024 * 1024) throw new Error('Oversized CodexHost frame');
       if (!line.trim()) {
         yield { type: 'heartbeat' };
         continue;

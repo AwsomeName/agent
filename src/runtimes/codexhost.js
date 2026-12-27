@@ -61,10 +61,16 @@ async function discoverEndpoints(env = process.env) {
     const cliHost = endpoint(cli.endpoint, cli.token);
     if (!address || endpoint(address, cli.token)?.url === cliHost?.url) external = cliHost;
   }
+  // Never send an on-disk Web credential to an unrelated override port.
+  const webToken = env.CHATCC_CODEXHOST_WEB_TOKEN;
+  const webAddress = env.CHATCC_CODEXHOST_WEB_URL;
+  const localWeb = endpoint(ready.address, local.token || access.secret);
+  const web = webToken
+    ? endpoint(webAddress || ready.address || 'http://127.0.0.1:4400', webToken)
+    : !webAddress || endpoint(webAddress, localWeb?.token)?.url === localWeb?.url ? localWeb : null;
   // Never parse loginUrl or accept credentials embedded in an address.
   return {
-    web: endpoint(env.CHATCC_CODEXHOST_WEB_URL || ready.address || 'http://127.0.0.1:4400',
-      env.CHATCC_CODEXHOST_WEB_TOKEN || local.token || access.secret),
+    web,
     external,
   };
 }

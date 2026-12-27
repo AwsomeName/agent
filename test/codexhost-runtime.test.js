@@ -54,6 +54,7 @@ test('discovers private records without retaining credentials in metadata or bri
   expect(JSON.stringify([snapshot, descriptor, registry.get()])).not.toMatch(/private-|secondary|ignore-me/);
   const redirected = await discoverEndpoints({ HOME: home, CHATCC_CODEXHOST_EXTERNAL_URL: 'http://127.0.0.1:1' });
   expect(redirected.external).toBeNull();
+  expect((await discoverEndpoints({ HOME: home, CHATCC_CODEXHOST_WEB_URL: 'http://127.0.0.1:1' })).web).toBeNull();
   await fs.unlink(path.join(files(), 'web/auth.json'));
   expect((await discoverEndpoints({ HOME: home })).web.token).toBe('secondary');
   await fs.unlink(path.join(files(), 'cli-credentials.json'));

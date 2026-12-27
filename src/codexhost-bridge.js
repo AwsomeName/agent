@@ -1,3 +1,4 @@
+const { redactCredentials } = require('./redact-credentials');
 const { randomUUID } = require('crypto');
 const { setTimeout: delay } = require('timers/promises');
 const { ProcessQueue, QUEUE_CANCELLED } = require('./process-queue');
@@ -20,12 +21,16 @@ const SNAPSHOT_METHODS = new Set([
 
 // Keep a possible token prefix across adjacent deltas. Offsets still refer
 // to the original Host text, never its redacted representation.
-function textFilter(secrets, clean) {
+function textFilter(secrets, mask) {
   let pending = '';
   return (value, final = false) => {
-    const text = clean(pending + value);
+    const text = mask(pending + value);
     pending = '';
     if (!final) {
+      // Hold incomplete credential-like words until the next separator.
+      pending = /(?:\b(?:eyJ|[sap]k-)[\w.\-]*|\b(?:Bearer|Basic)\s+[\w.+~\/=\-]*|(?:token|secret|password|api[-_]?key)["']?\s*[:=]\s*["']?[^\s"',}]*)$/i.exec(text)?.[0] || '';
+      const tail = /\b(?:e|ey|s|a|p|sk|ak|pk|b|be|bea|bear|beare|bearer|ba|bas|basi|basic)$/i.exec(text)?.[0];
+      if (tail && tail.length > pending.length) pending = tail;
       for (const token of secrets) {
         for (let n = Math.min(text.length, token.length - 1); n > pending.length; n--) {
           if (text.endsWith(token.slice(0, n))) {
@@ -35,7 +40,7 @@ function textFilter(secrets, clean) {
         }
       }
     }
-    return text.slice(0, text.length - pending.length);
+    return redactCredentials(text.slice(0, text.length - pending.length));
   };
 }
 
@@ -89,6 +94,7 @@ class CodexHostBridge {
     this.pollMs = options.pollMs || 1200;
     this.queue = new ProcessQueue(options);
     this.active = new Map();
+    this.waiting = new Set();
   }
 
   getQueueStatus() { return this.queue.getStatus(); }
@@ -119,7 +125,8 @@ class CodexHostBridge {
       cc_type: type, ...turn.ids, ...fields,
     }, FRAME_LIMIT);
     // An oversized control must never turn into an approval with hidden details.
-    if (payload.payload_truncated && (type === 'user_question' || type === 'agent_tool')) {
+    if ((type === 'agent_tool' && JSON.stringify(payload.input) !== JSON.stringify(fields.input))
+        || (payload.payload_truncated && (type === 'user_question' || type === 'agent_tool'))) {
       await this.status(turn, 'needs_input', '请在 CodexHost 中处理超长交互请求。');
       return false;
     }
@@ -146,11 +153,18 @@ class CodexHostBridge {
       ids, from, threadId: '', offsets: new Map(), pending: new Map(), seen: new Set(),
       controller: new AbortController(), started: Date.now(),
     };
+    this.waiting.add(turn);
     try {
-      await this.queue.enqueue(sessionID, () => this.run(turn, content, options), { requestID: ids.request_id });
+      await this.queue.enqueue(sessionID, () => {
+        this.waiting.delete(turn);
+        if (turn.cancelled) return this.finish(turn, 'cancelled');
+        return this.run(turn, content, options);
+      }, { requestID: ids.request_id });
     } catch (error) {
-      if (turn.ended) return;
+      if (turn.ended) throw new Error('CodexHost terminal delivery failed');
       await this.finish(turn, error.code === QUEUE_CANCELLED ? 'cancelled' : 'failed');
+    } finally {
+      this.waiting.delete(turn);
     }
   }
 
@@ -168,7 +182,7 @@ class CodexHostBridge {
 
   async run(turn, content, options) {
     const session = turn.ids.session_id;
-    turn.started = Date.now();
+    turn.lastEvent = turn.started = Date.now();
     this.active.set(session, turn);
     const monitor = setInterval(() => {
       if (Date.now() - turn.lastEvent >= 60000) {
@@ -180,8 +194,9 @@ class CodexHostBridge {
     try {
       const { web, external } = await this.discover();
       const secrets = [web?.token, external?.token].filter(Boolean);
-      turn.clean = value => secrets.reduce((s, token) => s.replaceAll(token, '[redacted]'), string(value));
-      turn.filter = textFilter(secrets, turn.clean);
+      const mask = value => secrets.reduce((s, token) => s.replaceAll(token, '[redacted]'), string(value));
+      turn.clean = value => redactCredentials(mask(value));
+      turn.filter = textFilter(secrets, mask);
       const threadId = options.runtimeSessionId || options.claudeSessionId || '';
       if (threadId) this.identify(turn, threadId);
       const cwd = options.cwd || process.cwd();
@@ -197,6 +212,17 @@ class CodexHostBridge {
       turn.target = turn.web ? web : external;
       await this.send(turn, 'stream_start', { supports_streaming: turn.web, supports_approvals: turn.web });
       if (!turn.target || turn.cancel) throw new Error('No active connection');
+      // A caller-supplied thread can belong to another workspace. Verify the
+      // Host's actual cwd before sending any prompt or resuming the thread.
+      if (threadId && options.workspaceRestricted) {
+        const prior = turn.web
+          ? await this.post(turn, 'snapshot', { threadId, truncateToolOutput: true })
+          : await this.post(turn, 'thread/read', { threadId, view: 'result' });
+        const matches = turn.web
+          ? prior?.thread?.id === threadId && prior.thread.cwd === cwd && prior.cursor?.epoch === turn.stream.epoch
+          : prior?.threadId === threadId && prior.cwd === cwd && (!prior.hostId || prior.hostId === 'local');
+        if (!matches || turn.cancel) throw new Error('Cannot verify thread workspace');
+      }
       let receipt;
       if (turn.web) {
         const started = threadId
@@ -205,11 +231,13 @@ class CodexHostBridge {
         this.identify(turn, started?.thread?.id || started?.threadId || threadId);
         await options.onRuntimeSessionId?.(turn.threadId);
         if (turn.cancel) throw new Error('Cancelled');
+        turn.submitting = true;
         receipt = await this.rpc(turn, 'turn/start', {
           threadId: turn.threadId, input: [{ type: 'text', text: content, text_elements: [] }],
           clientUserMessageId: turn.ids.request_id,
         });
       } else {
+        turn.submitting = true;
         receipt = threadId
           ? await this.post(turn, 'thread/send', { threadId, message: content })
           : await this.post(turn, 'delegate/start', {
@@ -217,10 +245,10 @@ class CodexHostBridge {
           });
         this.identify(turn, receipt?.threadId);
       }
-      turn.turnId = receipt?.turn?.id || receipt?.turnId;
-      if (!string(turn.turnId)) throw new Error('Missing turn receipt');
-      if (!turn.web) await options.onRuntimeSessionId?.(turn.threadId);
+      turn.turnId = string(receipt?.turn?.id || receipt?.turnId);
+      if (!turn.turnId) throw new Error('Missing turn receipt');
       turn.ready?.();
+      if (!turn.web) await options.onRuntimeSessionId?.(turn.threadId);
       if (turn.cancel) await turn.cancel;
       if (!turn.cancelled) {
         await this.status(turn, 'running', 'CodexHost 正在运行。');
@@ -236,7 +264,7 @@ class CodexHostBridge {
       turn.stream?.close();
       turn.controller.abort();
       this.active.delete(session);
-      await this.finish(turn, turn.cancelled || (turn.cancel && !turn.turnId) ? 'cancelled' : state);
+      await this.finish(turn, turn.cancelled || (turn.cancel && !turn.submitting) ? 'cancelled' : state);
     }
   }
 
@@ -254,6 +282,9 @@ class CodexHostBridge {
 
   async observe(turn) {
     if (turn.web) {
+      // The Host can finish between subscription and the start receipt.
+      const initial = await this.snapshot(turn);
+      if (terminal.has(initial)) return initial;
       for await (const event of events(turn.stream)) {
         if (turn.cancelled) return 'cancelled';
         if (event.type === 'hello' && event.cursor?.epoch !== turn.stream.epoch) break;
@@ -342,7 +373,7 @@ class CodexHostBridge {
     }
     turn.observed = true;
     if (data.status === 'completed') {
-      if (data.result?.availability !== 'available') return 'failed';
+      if (data.result?.availability !== 'available' || typeof data.result.text !== 'string') return 'failed';
       await this.text(turn, 'result', 0, data.result.text);
     } else if (!terminal.has(data.status)) {
       const controls = list(data.pendingQuestions).filter(q => q?.turnId === turn.turnId).map(q => {
@@ -351,7 +382,7 @@ class CodexHostBridge {
         return {
           requestId: q.interactionId, asyncQuestion,
           interaction: { type: 'question', questions: asyncQuestion
-            ? [{ id: raw.questionItemId || q.interactionId, prompt: raw.title, options: raw.options }]
+            ? [{ id: raw.questionItemId || q.interactionId, prompt: raw.title, options: raw.options, secret: raw.secret || raw.isSecret }]
             : raw.questions },
         };
       });
@@ -374,6 +405,7 @@ class CodexHostBridge {
       if (control.kind === 'question') {
         const questions = questionsFor(interaction.questions, turn.clean);
         if (!questions.length || questions.some(q => !q.id || !q.question)
+            || new Set(questions.map(q => q.id)).size !== questions.length
             || new Set(questions.map(q => q.question)).size !== questions.length
             || interaction.questions.some(q => q?.secret || q?.isSecret)) {
           await this.status(turn, 'needs_input', '请在 CodexHost 中处理此问题。');
@@ -390,8 +422,10 @@ class CodexHostBridge {
         control.native = ['item/commandExecution/requestApproval', 'item/fileChange/requestApproval'].includes(method);
         control.actionId = !!params.requestedSchema?.properties?.actionId;
         const rawCommand = params.command || interaction.subject?.command;
-        const command = turn.clean(Array.isArray(rawCommand) ? rawCommand.join(' ') : rawCommand);
-        if (Buffer.byteLength(command) > 1200) {
+        const command = Array.isArray(rawCommand) ? rawCommand.join(' ') : string(rawCommand);
+        const details = [command, interaction.title, interaction.description, params.path || params.grantRoot];
+        if (Buffer.byteLength(command) > 1200 || details.some(value => value && turn.clean(value) !== value)
+            || (method === 'item/commandExecution/requestApproval' && !command)) {
           turn.seen.add(key);
           await this.status(turn, 'needs_input', '请在 CodexHost 中确认完整命令。');
           continue;
@@ -450,11 +484,20 @@ class CodexHostBridge {
   async cancelGeneration(session, from, options = {}) {
     const turn = this.active.get(session);
     const target = options.targetRequestID;
-    if (!turn || turn.from !== from || (options.runtimeSessionID && turn.threadId
-        && options.runtimeSessionID !== turn.threadId)) return controlRejected('CONTROL_NOT_PENDING');
-    if (target && target !== turn.ids.request_id) {
-      return this.queue.cancelRequest(session, target) ? controlAccepted() : controlRejected('CONTROL_NOT_PENDING');
+    // ProcessQueue starts tasks in a microtask. Stop must also cover the
+    // interval between admission and registration in the active map.
+    const queued = [...this.waiting].filter(t => t.ids.session_id === session && t.from === from
+      && (!target || t.ids.request_id === target));
+    if (!turn || (target && target !== turn.ids.request_id)) {
+      if (!queued.length) return controlRejected('CONTROL_NOT_PENDING');
+      for (const item of queued) {
+        item.cancelled = true;
+        this.queue.cancelRequest(session, item.ids.request_id);
+      }
+      return controlAccepted();
     }
+    if (turn.from !== from || (options.runtimeSessionID && turn.threadId
+        && options.runtimeSessionID !== turn.threadId)) return controlRejected('CONTROL_NOT_PENDING');
     if (!target) this.queue.cancelSession(session);
     if (!turn.cancel) turn.cancel = this.interrupt(turn);
     return turn.cancel;
@@ -464,6 +507,9 @@ class CodexHostBridge {
     // Wait for an in-flight submission receipt so Stop targets exactly this turn.
     if (!turn.turnId) await new Promise(resolve => { turn.ready = resolve; });
     try {
+      if (!turn.turnId && turn.submitting) {
+        return controlRejected('CONTROL_DELIVERY_FAILED', 'CodexHost 未确认提交，无法确认取消。', false);
+      }
       if (turn.turnId) {
         const { threadId, turnId } = turn;
         if (turn.web) {
@@ -475,7 +521,7 @@ class CodexHostBridge {
             throw new Error('Turn is no longer active');
           }
           const result = await this.post(turn, 'thread/cancel', { threadId });
-          if (!result?.cancelled || result.turnId !== turnId) throw new Error('Not cancelled');
+          if (!result?.cancelled || result.threadId !== threadId || result.turnId !== turnId) throw new Error('Not cancelled');
         }
       }
       turn.cancelled = true;
@@ -490,11 +536,13 @@ class CodexHostBridge {
 
   async closeSession(session, { from } = {}) {
     const turn = this.active.get(session);
-    if (!turn || (from && turn.from !== from)) return false;
-    return (await this.cancelGeneration(session, turn.from)).ok;
+    const owner = turn?.from || [...this.waiting].find(t => t.ids.session_id === session)?.from;
+    if (!owner || (from && owner !== from)) return false;
+    return (await this.cancelGeneration(session, owner)).ok;
   }
 
   async killAll() {
+    for (const turn of this.waiting) turn.cancelled = true;
     this.queue.cancelAll();
     await Promise.all([...this.active].map(async ([session, turn]) => {
       await this.cancelGeneration(session, turn.from);

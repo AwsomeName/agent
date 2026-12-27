@@ -32,6 +32,7 @@ test('Studio streams change-only notifications and routes controls to the same p
   const requests = [];
   let channel;
   let step = 0;
+  let submitted = false;
   const text = 'ready\n' + '\x01"😀'.repeat(4200);
   function notify(method) {
     channel.write(JSON.stringify({ type: 'changed', threadId, cursor, method }) + '\n');
@@ -49,6 +50,7 @@ test('Studio streams change-only notifications and routes controls to the same p
     const reply = result => res.end(JSON.stringify({ result }));
     if (body.method === 'thread/resume') return reply({ thread: { id: threadId } });
     if (body.method === 'turn/start') {
+      submitted = true;
       notify('item/agentMessage/delta');
       return reply({ turn: { id: turnId } });
     }
@@ -63,12 +65,12 @@ test('Studio streams change-only notifications and routes controls to the same p
         items: [{ id: 'a', type: 'agentMessage', text: step ? text : 'ready' }],
       };
       reply({
-        cursor, activeTurnId: turnId, thread: { id: threadId, turns: [] }, interactions,
+        cursor, activeTurnId: turnId, thread: { id: threadId, cwd: process.cwd(), turns: [] }, interactions,
         turnsPage: { data: [
           { id: 'old', items: [{ type: 'agentMessage', id: 'a', text: 'old history' }] }, current,
         ] },
       });
-      if (step === 0) {
+      if (step === 0 && submitted) {
         step++;
         notify('item/tool/requestUserInput');
       }
