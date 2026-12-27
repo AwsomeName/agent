@@ -1,4 +1,4 @@
-const { spawn, execFile } = require('child_process');
+const { spawn } = require('child_process');
 const readline = require('readline');
 const crypto = require('crypto');
 const fs = require('fs');
@@ -14,7 +14,6 @@ const {
   applyGlmProxyClaudeEnv,
 } = require('./glm-proxy-service');
 const { streamEndPushOptions } = require('./push-options');
-const { resolveClaudeCommand: resolveClaudeRuntimeCommand } = require('./runtimes/claude-code');
 const {
   CHATCC_EVENT_TYPES,
   CLAUDE_CODE_PROTOCOL_PROFILES,
@@ -35,11 +34,21 @@ const { getVersion } = require('./version');
 const { controlAccepted, controlRejected } = require('./control-result');
 const { buildPermissions, buildRuntimePermissionProfile } = require('./runtime-permission-profile');
 const { RuntimeToolIDMap } = require('./runtime-tool-id-map');
-
-function envMs(name, fallback) {
-  const value = Number(process.env[name]);
-  return Number.isFinite(value) && value > 0 ? value : fallback;
-}
+const {
+  collectClaudeEnvDiagnostics, claudeRouteDiagnostics, formatClaudeRouteDiagnostics,
+  redactDiagnosticText, summarizeToolInput, summarizeClaudeEvent,
+  diagnosticFields, diagnosticSuffix, enrichStreamEndPayload,
+} = require('./claude-diagnostics');
+const {
+  envMs, resolveClaudeCommand, safeExecFile, resolveCommandPath, spawnProcessOptions,
+  killProcessGroup, settleWithin, bestEffortStreamFD, createClaudeProcessLifecycle,
+} = require('./claude-process');
+const {
+  parseClaudeEventLine, writeToStdin, controlResponseEvent, sendControlResponseCommitted,
+} = require('./claude-stream-json');
+const {
+  firstOutputTimeoutMs, inferBashMaxRuntimeMs, toolIdleTimeoutMsForEntry, startClaudeTurnMonitor,
+} = require('./claude-turn-monitor');
 
 function normalizeBridgePermissions(permissions = null) {
   return buildPermissions(permissions);
@@ -53,201 +62,12 @@ function expiredQuestionTtlMs() {
   return envMs('CHATCC_EXPIRED_QUESTION_TTL_MS', 24 * 60 * 60 * 1000);
 }
 
-function firstOutputTimeoutMs(route = {}) {
-  const fallback = route.provider_route === 'glm_litellm_local_proxy'
-    ? 3 * 60 * 1000
-    : 45 * 1000;
-  return envMs('CHATCC_CLAUDE_FIRST_OUTPUT_TIMEOUT_MS', fallback);
-}
-
 function textInputMode() {
   return 'stream';
 }
 
 function shouldUseStreamInputForText() {
   return true;
-}
-
-function resolveClaudeCommand() {
-  return resolveClaudeRuntimeCommand(process.env).command;
-}
-
-function isSecretEnvKey(key) {
-  return /(KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|CREDENTIAL|COOKIE)/i.test(key);
-}
-
-function summarizeEnvValue(key, value) {
-  if (value == null || value === '') return '';
-  if (isSecretEnvKey(key)) return '<set>';
-
-  if (/PROXY/i.test(key)) {
-    try {
-      const url = new URL(value);
-      url.username = '';
-      url.password = '';
-      return url.toString();
-    } catch {
-      return '<set>';
-    }
-  }
-
-  if (/PATH$/i.test(key)) {
-    return String(value).split(path.delimiter).slice(0, 8).join(path.delimiter);
-  }
-
-  const text = String(value);
-  return text.length > 240 ? text.slice(0, 240) + '...[truncated]' : text;
-}
-
-function collectClaudeEnvDiagnostics(env = process.env) {
-  const interestingKeys = Object.keys(env)
-    .filter(key => /(ANTHROPIC|CLAUDE|BIGMODEL|OPENAI|BASE_URL|API_BASE|PROXY|PATH|HOME|SHELL)/i.test(key))
-    .sort();
-  const diag = {};
-  for (const key of interestingKeys) {
-    diag[key] = summarizeEnvValue(key, env[key]);
-  }
-  return diag;
-}
-
-function claudeRouteDiagnostics({
-  env = process.env,
-  adapter = '',
-  args = [],
-  settingSources,
-  providerEnvPolicy = '',
-  settingsProviderConfigured = false,
-  ignoredProviderEnvKeys = [],
-  settingsProviderKeys = [],
-  settingsProviderBaseUrl = '',
-  settingsProviderModel = '',
-} = {}) {
-  const rawBaseUrl = String(env.ANTHROPIC_BASE_URL || '');
-  const baseUrl = rawBaseUrl
-    ? summarizeEnvValue('ANTHROPIC_BASE_URL', rawBaseUrl)
-    : settingsProviderBaseUrl
-      ? summarizeEnvValue('ANTHROPIC_BASE_URL', settingsProviderBaseUrl)
-      : '';
-  let resolvedSettingSources = Array.isArray(settingSources)
-    ? settingSources.join(',')
-    : String(settingSources || '');
-  if (!resolvedSettingSources && Array.isArray(args)) {
-    const idx = args.indexOf('--setting-sources');
-    if (idx >= 0) resolvedSettingSources = String(args[idx + 1] || '');
-  }
-  const glmProxyEnabled = env.CHATCC_GLM_PROXY_ENABLED === '1'
-    && /^https?:\/\/127\.0\.0\.1:\d+/.test(rawBaseUrl);
-  const providerRoute = glmProxyEnabled
-    ? 'glm_litellm_local_proxy'
-    : settingsProviderConfigured
-      ? 'claude_settings'
-    : rawBaseUrl
-      ? 'custom_anthropic_base_url'
-      : 'default_anthropic';
-  return {
-    adapter,
-    provider_route: providerRoute,
-    glm_proxy_enabled: glmProxyEnabled ? '1' : '0',
-    anthropic_base_url: baseUrl,
-    setting_sources: resolvedSettingSources,
-    provider_env_policy: providerEnvPolicy,
-    settings_provider_configured: settingsProviderConfigured ? '1' : '0',
-    ignored_provider_env_keys: ignoredProviderEnvKeys.join(','),
-    settings_provider_keys: settingsProviderKeys.join(','),
-    settings_provider_base_url: settingsProviderBaseUrl ? summarizeEnvValue('ANTHROPIC_BASE_URL', settingsProviderBaseUrl) : '',
-    settings_provider_model: String(settingsProviderModel || ''),
-    anthropic_model: String(
-      env.ANTHROPIC_MODEL
-      || env.ANTHROPIC_DEFAULT_SONNET_MODEL
-      || env.ANTHROPIC_DEFAULT_OPUS_MODEL
-      || env.ANTHROPIC_DEFAULT_HAIKU_MODEL
-      || settingsProviderModel
-      || ''
-    ),
-  };
-}
-
-function formatClaudeRouteDiagnostics(route = {}) {
-  return [
-    `adapter=${route.adapter || ''}`,
-    `provider_route=${route.provider_route || ''}`,
-    `glm_proxy_enabled=${route.glm_proxy_enabled || '0'}`,
-    `anthropic_base_url=${route.anthropic_base_url || ''}`,
-    `setting_sources=${route.setting_sources || ''}`,
-    `provider_env_policy=${route.provider_env_policy || ''}`,
-    `ignored_provider_env_keys=${route.ignored_provider_env_keys || ''}`,
-    `settings_provider_base_url=${route.settings_provider_base_url || ''}`,
-    `anthropic_model=${route.anthropic_model || ''}`,
-  ].join(' ');
-}
-
-function safeExecFile(command, args = []) {
-  return new Promise((resolve) => {
-    if (typeof execFile !== 'function') {
-      resolve('');
-      return;
-    }
-    execFile(command, args, {
-      encoding: 'utf-8',
-      timeout: 5000,
-      windowsHide: true,
-    }, (error, stdout = '') => {
-      resolve(error ? '' : String(stdout || '').trim());
-    });
-  });
-}
-
-async function resolveCommandPath(command) {
-  if (!command) return '';
-  if (path.isAbsolute(command)) return command;
-  return safeExecFile(process.platform === 'win32' ? 'where' : '/usr/bin/which', [command]);
-}
-
-function isUserVisibleClaudeEvent(event) {
-  const type = event?.type;
-  if (!type || type === 'system') return false;
-  if (type === 'result' || type === 'error' || type === 'control_request' || type === 'sdk_control_request') return true;
-  const content = Array.isArray(event.message?.content) ? event.message.content : [];
-  return content.some((block) => {
-    if (!block || typeof block !== 'object') return false;
-    if (block.type === 'text') return String(block.text || '').trim().length > 0;
-    if (block.type === 'tool_use' || block.type === 'tool_result') return true;
-    return false;
-  });
-}
-
-function isClaudeApiRetryEvent(event) {
-  return event?.type === 'system' && String(event.subtype || '').toLowerCase() === 'api_retry';
-}
-
-function redactDiagnosticText(value) {
-  return String(value || '')
-    .replace(/(token|secret|password|passwd|apikey|api_key|authorization)["']?\s*[:=]\s*"?[^\s"',}]+/gi, '$1=***')
-    .replace(/\b(sk|pk|ak)-[A-Za-z0-9_-]{12,}\b/g, '$1-***')
-    .replace(/https?:\/\/[^\s"'<>]*[?&](?:token|signature|sign|sig|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token)=[^\s"'<>]+/gi, '[redacted_signed_url]');
-}
-
-function summarizeToolInput(toolName, input = {}) {
-  const tool = String(toolName || '');
-  const obj = input && typeof input === 'object' ? input : {};
-  let summary = '';
-  if (tool === 'Bash') {
-    summary = obj.command || '';
-  } else if (['Read', 'Write', 'Edit', 'MultiEdit'].includes(tool)) {
-    summary = obj.file_path || obj.path || '';
-  } else if (tool === 'Glob') {
-    summary = [obj.path, obj.pattern].filter(Boolean).join(' ');
-  } else if (tool === 'Grep') {
-    summary = [obj.path, obj.pattern].filter(Boolean).join(' ');
-  } else if (tool === 'WebSearch') {
-    summary = obj.query || '';
-  } else if (tool === 'WebFetch') {
-    summary = obj.url || obj.prompt || '';
-  } else {
-    try { summary = JSON.stringify(obj); } catch { summary = String(obj || ''); }
-  }
-  const redacted = redactDiagnosticText(summary).replace(/\s+/g, ' ').trim();
-  return redacted.length > 500 ? `${redacted.slice(0, 500)}...[truncated]` : redacted;
 }
 
 function toolInputCorrelationFingerprint(input = {}) {
@@ -267,54 +87,6 @@ function toolInputCorrelationFingerprint(input = {}) {
   } catch {
     return '';
   }
-}
-
-function durationToMs(value, unit = '') {
-  const n = Number(value);
-  if (!Number.isFinite(n) || n <= 0) return 0;
-  const normalized = String(unit || '').toLowerCase();
-  if (['h', 'hr', 'hour', 'hours', '小时'].includes(normalized)) return n * 60 * 60 * 1000;
-  if (['m', 'min', 'mins', 'minute', 'minutes', '分钟'].includes(normalized)) return n * 60 * 1000;
-  return n * 1000;
-}
-
-function inferBashMaxRuntimeMs(text = '') {
-  const summary = String(text || '');
-  const candidates = [];
-  for (const match of summary.matchAll(/\btimeout\s+(?:--[^\s]+\s+)*(\d+(?:\.\d+)?)([smhd]?|sec|secs|second|seconds|min|mins|minute|minutes|hour|hours)?\b/gi)) {
-    candidates.push(durationToMs(match[1], match[2]));
-  }
-  for (const match of summary.matchAll(/\b(?:ELAPSED|SECONDS|DURATION|TIMEOUT|NOW\s*-\s*START)[^\n;|&]{0,80}-(?:ge|gt)\s+(\d{2,6})\b/gi)) {
-    candidates.push(durationToMs(match[1], 's'));
-  }
-  for (const match of summary.matchAll(/\b(\d+(?:\.\d+)?)\s*-\s*(?:min|minute|minutes)\b/gi)) {
-    candidates.push(durationToMs(match[1], 'min'));
-  }
-  for (const match of summary.matchAll(/\b(?:max|maximum|最多|最长)\s*(\d+(?:\.\d+)?)\s*(s|sec|secs|second|seconds|秒|m|min|mins|minute|minutes|分钟|h|hour|hours|小时)\b/gi)) {
-    candidates.push(durationToMs(match[1], match[2]));
-  }
-  return Math.max(0, ...candidates.filter(ms => Number.isFinite(ms) && ms > 0));
-}
-
-function toolIdleTimeoutMsForEntry(entry = {}, baseMs = 60 * 1000) {
-  const toolName = String(entry?.lastTool?.name || '');
-  if (toolName !== 'Bash') return baseMs;
-  const bashBaseMs = envMs('CHATCC_CLAUDE_BASH_TOOL_IDLE_TIMEOUT_MS', Math.max(baseMs, 10 * 60 * 1000));
-  const maxMs = envMs('CHATCC_CLAUDE_MAX_TOOL_IDLE_TIMEOUT_MS', 2 * 60 * 60 * 1000);
-  const inferredMs = inferBashMaxRuntimeMs([
-    entry?.lastTool?.inputSummary || '',
-    entry?.lastTask?.description || '',
-    entry?.lastTask?.summary || '',
-  ].filter(Boolean).join(' '));
-  const bufferMs = Math.min(Math.max(baseMs, 60 * 1000), 3 * 60 * 1000);
-  const timeoutMs = inferredMs > 0
-    ? Math.max(bashBaseMs, inferredMs + bufferMs)
-    : bashBaseMs;
-  return Math.min(timeoutMs, maxMs);
-}
-
-function isPendingToolState(state) {
-  return !!state && !['completed', 'failed', 'denied_by_user'].includes(state);
 }
 
 function extractAbsolutePathsFromShell(command) {
@@ -500,208 +272,6 @@ function classifyToolPolicy(toolName, input = {}, cwd = process.cwd()) {
     riskLevel: 'medium',
     approvalReason: '',
   };
-}
-
-function spawnProcessOptions(options = {}) {
-  return {
-    ...options,
-    detached: process.platform !== 'win32',
-  };
-}
-
-function killProcessGroup(proc, signal = 'SIGTERM') {
-  if (!proc) return false;
-  if (!proc.pid) {
-    try {
-      proc.kill(signal);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-  if (process.platform !== 'win32') {
-    try {
-      process.kill(-proc.pid, signal);
-      return true;
-    } catch (groupErr) {
-      try {
-        proc.kill(signal);
-        return true;
-      } catch {
-        return false;
-      }
-    }
-  }
-  try {
-    proc.kill(signal);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function settleWithin(promise, timeoutMs) {
-  const ms = Math.max(1, Number(timeoutMs) || 1);
-  return new Promise((resolve) => {
-    let finished = false;
-    const finish = (result) => {
-      if (finished) return;
-      finished = true;
-      clearTimeout(timer);
-      resolve(result);
-    };
-    const timer = setTimeout(() => finish({ status: 'timeout' }), ms);
-    timer.unref?.();
-    Promise.resolve(promise).then(
-      value => finish({ status: 'fulfilled', value }),
-      error => finish({ status: 'rejected', error })
-    );
-  });
-}
-
-function bestEffortStreamFD(stream) {
-  const candidate = stream?.fd ?? stream?._handle?.fd;
-  return Number.isInteger(candidate) && candidate >= 0 ? candidate : null;
-}
-
-function summarizeClaudeEvent(event) {
-  if (!event || typeof event !== 'object') return { type: '', subtype: '' };
-  const message = event.message || {};
-  const content = Array.isArray(message.content) ? message.content : [];
-  const toolUse = content.find(block => block?.type === 'tool_use');
-  const toolResult = content.find(block => block?.type === 'tool_result');
-  const request = event.request || {};
-  return {
-    type: String(event.type || ''),
-    subtype: String(event.subtype || request.subtype || ''),
-    role: String(message.role || ''),
-    tool_name: String(toolUse?.name || request.tool_name || ''),
-    tool_use_id: String(toolUse?.id || toolResult?.tool_use_id || request.tool_use_id || ''),
-    control_request_id: String(event.request_id || request.request_id || ''),
-    api_retry_attempt: event.attempt === undefined ? '' : String(event.attempt),
-    api_retry_max_retries: event.max_retries === undefined ? '' : String(event.max_retries),
-    api_retry_error_status: event.error_status === undefined ? '' : String(event.error_status),
-    api_retry_error: event.error === undefined ? '' : redactDiagnosticText(event.error),
-  };
-}
-
-function diagnosticFields(entry = {}) {
-  const last = entry.lastClaudeEvent || {};
-  const lastApiRetry = entry.lastApiRetrySummary || {};
-  const tool = entry.lastTool || {};
-  const control = entry.lastControlRequest || {};
-  const result = entry.lastToolResult || {};
-  const task = entry.lastTask || {};
-  const rateLimit = entry.lastRateLimit || {};
-  const authStatus = entry.lastAuthStatus || {};
-  const toolUseSummary = entry.lastToolUseSummary || {};
-  const sdkEventDetail = entry.lastSdkEventDetail || {};
-  const route = entry.routeDiagnostics || {};
-  return {
-    provider_route: route.provider_route || '',
-    glm_proxy_enabled: route.glm_proxy_enabled || '',
-    anthropic_base_url: route.anthropic_base_url || '',
-    setting_sources: route.setting_sources || '',
-    last_event_type: last.type || '',
-    last_event_subtype: last.subtype || '',
-    last_event_role: last.role || '',
-    last_event_age_ms: entry.lastEventAt ? Date.now() - entry.lastEventAt : '',
-    last_api_retry_attempt: last.api_retry_attempt || lastApiRetry.api_retry_attempt || '',
-    last_api_retry_max_retries: last.api_retry_max_retries || lastApiRetry.api_retry_max_retries || '',
-    last_api_retry_error_status: last.api_retry_error_status || lastApiRetry.api_retry_error_status || '',
-    last_api_retry_error: last.api_retry_error || lastApiRetry.api_retry_error || '',
-    last_tool_name: tool.name || last.tool_name || '',
-    last_tool_use_id: tool.id || last.tool_use_id || '',
-    last_tool_state: tool.state || '',
-    last_tool_age_ms: tool.at ? Date.now() - tool.at : '',
-    last_tool_result_id: result.id || '',
-    last_tool_result_error: result.isError === undefined ? '' : String(result.isError),
-    last_task_id: task.id || '',
-    last_task_tool_use_id: task.toolUseID || '',
-    last_task_status: task.status || '',
-    last_task_type: task.taskType || '',
-    last_task_description: task.description || '',
-    last_task_summary: task.summary || '',
-    last_task_output_file: task.outputFile || '',
-    last_task_age_ms: task.at ? Date.now() - task.at : '',
-    last_rate_limit_status: rateLimit.status || '',
-    last_rate_limit_type: rateLimit.type || '',
-    last_rate_limit_error_code: rateLimit.errorCode || '',
-    last_auth_status: authStatus.isAuthenticating === undefined ? '' : String(authStatus.isAuthenticating),
-    last_auth_output: authStatus.output || '',
-    last_tool_use_summary: toolUseSummary.summary || '',
-    last_sdk_event_type: sdkEventDetail.type || '',
-    last_sdk_event_subtype: sdkEventDetail.subtype || '',
-    last_sdk_event_status: sdkEventDetail.status || '',
-    last_sdk_event_level: sdkEventDetail.level || '',
-    last_sdk_event_detail: [
-      sdkEventDetail.content && `content=${sdkEventDetail.content}`,
-      sdkEventDetail.summary && `summary=${sdkEventDetail.summary}`,
-      sdkEventDetail.error && `error=${sdkEventDetail.error}`,
-      sdkEventDetail.notification && `notification=${sdkEventDetail.notification}`,
-      sdkEventDetail.output && `output=${sdkEventDetail.output}`,
-    ].filter(Boolean).join('，'),
-    last_sdk_event_age_ms: sdkEventDetail.at ? Date.now() - sdkEventDetail.at : '',
-    last_control_request_id: control.requestId || last.control_request_id || '',
-    last_control_tool: control.toolName || '',
-    last_control_behavior: control.behavior || '',
-    last_control_age_ms: control.at ? Date.now() - control.at : '',
-  };
-}
-
-function runtimeMetadataForStreamEnd(entry = {}) {
-  const metadata = entry.runtimeMetadata || {};
-  return {
-    claude_code_version: metadata.claude_code_version || '',
-    adapter_profile: metadata.adapter_profile || CLAUDE_CODE_PROTOCOL_PROFILES.UNKNOWN,
-    claude_model: metadata.model || '',
-    agent_version: metadata.agent_version || getVersion(),
-    node_version: metadata.node_version || process.version,
-    platform: metadata.platform || os.platform(),
-  };
-}
-
-function finalStateForStreamEnd(payload = {}, entry = {}) {
-  if (payload.final_state) return payload.final_state;
-  if (payload.exit_code !== 0) return 'final_error';
-  if (String(payload.final_text || '') === MISSING_FINAL_AFTER_TOOL_TEXT) return 'missing_final_diagnostic';
-  if (String(payload.final_text || '').trim()) return 'final_text';
-  if (entry?.replyState?.sawAssistantText) return 'final_text';
-  return 'missing_final_diagnostic';
-}
-
-function enrichStreamEndPayload(payload = {}, entry = {}) {
-  return {
-    final_state: finalStateForStreamEnd(payload, entry),
-    ...runtimeMetadataForStreamEnd(entry),
-    ...payload,
-  };
-}
-
-function diagnosticSuffix(entry = {}) {
-  const fields = diagnosticFields(entry);
-  const parts = [
-    fields.last_event_type && `last_event=${fields.last_event_type}${fields.last_event_subtype ? `/${fields.last_event_subtype}` : ''}`,
-    fields.last_api_retry_error_status && `api_retry_status=${fields.last_api_retry_error_status}`,
-    fields.last_api_retry_error && `api_retry_error=${fields.last_api_retry_error.slice(0, 160)}`,
-    fields.provider_route && `provider_route=${fields.provider_route}`,
-    fields.last_tool_name && `last_tool=${fields.last_tool_name}`,
-    fields.last_tool_state && `tool_state=${fields.last_tool_state}`,
-    fields.last_tool_use_id && `tool_id=${fields.last_tool_use_id}`,
-    fields.last_task_id && `task_id=${fields.last_task_id}`,
-    fields.last_task_status && `task_status=${fields.last_task_status}`,
-    fields.last_task_description && `task=${fields.last_task_description.slice(0, 160)}`,
-    fields.last_rate_limit_status && `rate_limit=${fields.last_rate_limit_status}`,
-    fields.last_rate_limit_error_code && `rate_limit_error=${fields.last_rate_limit_error_code}`,
-    fields.last_auth_output && `auth=${fields.last_auth_output.slice(0, 160)}`,
-    fields.last_tool_use_summary && `tool_summary=${fields.last_tool_use_summary.slice(0, 160)}`,
-    fields.last_sdk_event_type && `sdk_event=${fields.last_sdk_event_type}${fields.last_sdk_event_subtype ? `/${fields.last_sdk_event_subtype}` : ''}`,
-    fields.last_sdk_event_status && `sdk_status=${fields.last_sdk_event_status}`,
-    fields.last_sdk_event_detail && `sdk_detail=${fields.last_sdk_event_detail.slice(0, 160)}`,
-    fields.last_control_request_id && `control_id=${fields.last_control_request_id}`,
-    fields.last_control_behavior && `control=${fields.last_control_behavior}`,
-  ].filter(Boolean);
-  return parts.length ? `（${parts.join('，')}）` : '';
 }
 
 class ClaudeBridge {
@@ -1143,109 +713,16 @@ class ClaudeBridge {
   }
 
   _writeToStdin(proc, msg) {
-    try {
-      if (!proc?.stdin?.writable) return false;
-      proc.stdin.write(JSON.stringify(msg) + '\n');
-      return true;
-    } catch (e) {
-      console.error('[Bridge] stdin write failed:', e.message, e.stack);
-      return false;
-    }
+    return writeToStdin(proc, msg);
   }
 
   _sendControlResponse(proc, requestId, response) {
     if (!requestId) return false;
-    const controlResponse = { ...(response || {}) };
-    if (controlResponse.behavior === 'allow' && controlResponse.updatedInput === undefined) {
-      controlResponse.updatedInput = {};
-    }
-    if (controlResponse.behavior === 'deny' && typeof controlResponse.message !== 'string') {
-      controlResponse.message = 'Tool execution denied';
-    }
-    return this._writeToStdin(proc, {
-      type: 'control_response',
-      response: {
-        subtype: 'success',
-        request_id: requestId,
-        response: controlResponse,
-      },
-    });
+    return this._writeToStdin(proc, controlResponseEvent(requestId, response));
   }
 
   _sendControlResponseCommitted(proc, requestId, response) {
-    if (!requestId) {
-      return Promise.resolve(controlRejected(
-        'CONTROL_RESPONSE_WRITE_FAILED',
-        'Control request id is missing.'
-      ));
-    }
-    if (!proc?.stdin?.writable) {
-      return Promise.resolve(controlRejected(
-        'CONTROL_STDIN_NOT_WRITABLE',
-        'Claude stdin is not writable.'
-      ));
-    }
-
-    const controlResponse = { ...(response || {}) };
-    if (controlResponse.behavior === 'allow' && controlResponse.updatedInput === undefined) {
-      controlResponse.updatedInput = {};
-    }
-    if (controlResponse.behavior === 'deny' && typeof controlResponse.message !== 'string') {
-      controlResponse.message = 'Tool execution denied';
-    }
-    const line = JSON.stringify({
-      type: 'control_response',
-      response: {
-        subtype: 'success',
-        request_id: requestId,
-        response: controlResponse,
-      },
-    }) + '\n';
-
-    return new Promise((resolve) => {
-      let settled = false;
-      const finish = (result) => {
-        if (settled) return;
-        settled = true;
-        if (timer) clearTimeout(timer);
-        resolve(result);
-      };
-      const timer = setTimeout(() => {
-        finish(controlRejected(
-          'CONTROL_RESPONSE_WRITE_FAILED',
-          'Timed out while writing control_response to Claude stdin.',
-          true
-        ));
-      }, 500);
-      timer.unref?.();
-
-      try {
-        if (proc.stdin.write.length >= 2) {
-          proc.stdin.write(line, (error) => {
-            if (error) {
-              console.error('[Bridge] control_response write failed:', error.message, error.stack);
-              finish(controlRejected(
-                'CONTROL_RESPONSE_WRITE_FAILED',
-                error.message,
-                true
-              ));
-              return;
-            }
-            finish(controlAccepted());
-          });
-        } else {
-          proc.stdin.write(line);
-          finish(controlAccepted());
-        }
-      } catch (error) {
-        console.error('[Bridge] control_response write failed:', error.message, error.stack);
-        finish(controlRejected(
-          'CONTROL_RESPONSE_WRITE_FAILED',
-          error.message,
-          true
-        ));
-      }
-    });
+    return sendControlResponseCommitted(proc, requestId, response);
   }
 
   async _failControlDelivery(pending, result, controlType) {
@@ -1838,7 +1315,7 @@ class ClaudeBridge {
 
     const controlRequestID = normalized.controlRequestID;
     if (!controlRequestID) {
-      console.error('[Bridge] Unsupported control request missing request_id:', JSON.stringify(normalized).slice(0, 300));
+      console.error('[Bridge] Unsupported control request missing request_id:');
       return;
     }
 
@@ -2475,7 +1952,7 @@ class ClaudeBridge {
           const resultText = String(event.result || '');
           void finish({
             success: true,
-            summary: (summary || resultText.slice(0, 200) || '上下文已压缩').slice(0, 500),
+            summary: (summary || redactDiagnosticText(resultText).slice(0, 200) || '上下文已压缩').slice(0, 500),
           });
         } else if (event.type === 'error') {
           void finish({
@@ -2671,7 +2148,6 @@ class ClaudeBridge {
     });
 
     let activeEntry = null;
-    let scheduleProcessExitCleanup = () => {};
     const claimTerminal = (payload, source = 'unknown') => {
       const entry = activeEntry || this._activeProcesses.get(msgID);
       if (!entry) return null;
@@ -2899,76 +2375,10 @@ class ClaudeBridge {
     };
     this._activeProcesses.set(msgID, activeEntry);
 
-    const recordStreamLifecycle = (level, channel, event, error = null) => {
-      logUploader.collect(level, '[ChatTrace] claude_stream_lifecycle', {
-        tag: 'ChatTrace',
-        request_id: requestId,
-        trace_id: traceId,
-        session_id: sessionID,
-        msg_id: msgID,
-        pid: proc.pid || '',
-        channel,
-        event,
-        fd: bestEffortStreamFD(proc[channel]),
-        close_reason: channel === 'stdin' && event !== 'created'
-          ? activeEntry.stdinCloseReason || 'unexpected'
-          : '',
-        error: error?.message || '',
-        critical: true,
-        flushSoon: true,
-      });
-    };
-    for (const channel of ['stdin', 'stdout', 'stderr']) {
-      recordStreamLifecycle('INFO', channel, 'created');
-    }
-
-    let transportGraceTimer = null;
-    let exitGraceTimer = null;
-    let killGraceTimer = null;
-    const clearLifecycleTimers = () => {
-      if (transportGraceTimer) clearTimeout(transportGraceTimer);
-      if (exitGraceTimer) clearTimeout(exitGraceTimer);
-      if (killGraceTimer) clearTimeout(killGraceTimer);
-      transportGraceTimer = null;
-      exitGraceTimer = null;
-      killGraceTimer = null;
-    };
-    const endStdin = (reason) => {
-      if (!proc.stdin?.writable) return false;
-      activeEntry.stdinCloseReason = reason;
-      recordStreamLifecycle('INFO', 'stdin', 'agent_end');
-      try {
-        proc.stdin.end();
-        return true;
-      } catch (error) {
-        recordStreamLifecycle('WARN', 'stdin', 'agent_end_error', error);
-        return false;
-      }
-    };
-    const requestTermination = (reason, signal = 'SIGTERM') => {
-      if (activeEntry.processCloseSeen) return;
-      activeEntry.cleanupReason = activeEntry.cleanupReason || reason;
-      activeEntry.stdinCloseReason = activeEntry.stdinCloseReason || 'failure_cleanup';
-      try { killProcessGroup(proc, signal); } catch {}
-      if (signal === 'SIGKILL' || killGraceTimer) return;
-      const killGraceMs = envMs('CHATCC_CLAUDE_KILL_GRACE_MS', 2000);
-      killGraceTimer = setTimeout(() => {
-        if (activeEntry.processCloseSeen) return;
-        try { killProcessGroup(proc, 'SIGKILL'); } catch {}
-      }, killGraceMs);
-      killGraceTimer.unref?.();
-    };
-    scheduleProcessExitCleanup = (reason) => {
-      if (activeEntry.processExitSeen || activeEntry.processCloseSeen || exitGraceTimer || killGraceTimer) return;
-      const exitGraceMs = envMs('CHATCC_CLAUDE_PROCESS_EXIT_GRACE_MS', 2000);
-      exitGraceTimer = setTimeout(() => {
-        if (activeEntry.processCloseSeen) return;
-        requestTermination(reason, 'SIGTERM');
-      }, exitGraceMs);
-      exitGraceTimer.unref?.();
-    };
-    activeEntry.requestTermination = requestTermination;
-    activeEntry.endStdin = endStdin;
+    const {
+      endStdin, requestTermination, scheduleProcessExitCleanup,
+      watchTransport, clearLifecycleTimers, recordStreamLifecycle,
+    } = createClaudeProcessLifecycle(activeEntry);
 
     // In stream-json input mode, send the user message via stdin after spawn.
     // Build content blocks: text first, then images as image media blocks.
@@ -3050,13 +2460,7 @@ class ClaudeBridge {
           scheduleProcessExitCleanup('protocol_terminal');
         }
       }
-      if (isUserVisibleClaudeEvent(event)) {
-        lastVisibleOutput = Date.now();
-        visibleOutputReceived = true;
-      }
-      if (!visibleOutputReceived && isClaudeApiRetryEvent(event)) {
-        apiRetryDuringStartup = true;
-      }
+      monitor.observe(event);
       if (!firstOutputLogged) {
         firstOutputLogged = true;
         logUploader.collect('INFO', '[ChatTrace] claude_first_output', {
@@ -3082,14 +2486,14 @@ class ClaudeBridge {
           }
         })
         .catch((e) => {
-          console.error('[Bridge] Failed to handle Claude event:', e.message, e.stack);
+          console.error('[Bridge] Failed to handle Claude event:', redactDiagnosticText(e.message));
           logUploader.collect('ERROR', '[ChatTrace] claude_event_handle_failed', {
             tag: 'ChatTrace',
             request_id: requestId,
             trace_id: traceId,
             session_id: sessionID,
             msg_id: msgID,
-            error: e.message,
+            error: redactDiagnosticText(e.message),
             critical: true,
             flushSoon: true,
           });
@@ -3098,76 +2502,12 @@ class ClaudeBridge {
 
     // The task Promise is settled only after ChildProcess `close`.
     let settled = false;
-    let timeoutCheck = null;
-
-    const triggerTransportFailure = (channel, event, error = null) => {
-      recordStreamLifecycle('WARN', channel, event, error);
-      if (
-        activeEntry.processCloseSeen
-        || activeEntry.processExitSeen
-        || activeEntry.protocolTerminalSeen
-        || activeEntry.terminalSettlement
-        || activeEntry.cancelled
-      ) return;
-      if (transportGraceTimer) return;
-      const graceMs = envMs('CHATCC_CLAUDE_TRANSPORT_EXIT_GRACE_MS', 150);
-      transportGraceTimer = setTimeout(() => {
-        transportGraceTimer = null;
-        if (
-          activeEntry.processCloseSeen
-          || activeEntry.processExitSeen
-          || activeEntry.protocolTerminalSeen
-          || activeEntry.terminalSettlement
-          || activeEntry.cancelled
-        ) return;
-        const detail = error?.message ? `: ${error.message}` : '';
-        const failure = {
-          exit_code: 1,
-          code: 'CLAUDE_RUNTIME_TRANSPORT_CLOSED',
-          error: `Claude ${channel} ${event} before protocol terminal${detail}`,
-          ...diagnosticFields(activeEntry),
-        };
-        activeEntry.acceptRuntimeEvents = false;
-        activeEntry.stdinCloseReason = activeEntry.stdinCloseReason || 'failure_cleanup';
-        void sendStreamEnd(failure);
-        requestTermination(`transport_${channel}_${event}`, 'SIGTERM');
-      }, graceMs);
-      transportGraceTimer.unref?.();
-    };
-
-    proc.on('exit', (code, signal) => {
-      activeEntry.processExitSeen = true;
-      activeEntry.processExitCode = code;
-      activeEntry.processExitSignal = signal || '';
-      clearLifecycleTimers();
-      recordStreamLifecycle('INFO', 'process', 'exit');
-    });
-    proc.stdout?.on?.('end', () => triggerTransportFailure('stdout', 'end'));
-    proc.stdout?.on?.('close', () => triggerTransportFailure('stdout', 'close'));
-    proc.stdout?.on?.('error', error => triggerTransportFailure('stdout', 'error', error));
-    proc.stdin?.on?.('close', () => {
-      if (usePermissionControl && !activeEntry.stdinCloseReason) {
-        triggerTransportFailure('stdin', 'close');
-      } else {
-        recordStreamLifecycle('INFO', 'stdin', 'close');
-      }
-    });
-    proc.stdin?.on?.('error', error => {
-      if (usePermissionControl && !activeEntry.stdinCloseReason) {
-        triggerTransportFailure('stdin', 'error', error);
-      } else {
-        recordStreamLifecycle('WARN', 'stdin', 'error', error);
-      }
-    });
-    proc.stderr?.on?.('end', () => recordStreamLifecycle('INFO', 'stderr', 'end'));
-    proc.stderr?.on?.('close', () => recordStreamLifecycle('INFO', 'stderr', 'close'));
-    proc.stderr?.on?.('error', error => recordStreamLifecycle('WARN', 'stderr', 'error', error));
-    rl.on('error', error => triggerTransportFailure('stdout', 'readline_error', error));
+    watchTransport(rl);
 
     proc.on('error', (err) => {
       activeEntry.processError = err;
       const asynchronousSpawnFailure = !proc.pid;
-      console.error(`[Bridge] Claude ${asynchronousSpawnFailure ? 'spawn' : 'process'} error:`, err.message, err.stack);
+      console.error(`[Bridge] Claude ${asynchronousSpawnFailure ? 'spawn' : 'process'} error:`, redactDiagnosticText(err.message));
       logUploader.collect('ERROR', asynchronousSpawnFailure
         ? '[ChatTrace] claude_async_spawn_error'
         : '[ChatTrace] claude_process_error', {
@@ -3177,11 +2517,11 @@ class ClaudeBridge {
         session_id: sessionID,
         msg_id: msgID,
         pid: proc.pid || '',
-        error: err.message,
+        error: redactDiagnosticText(err.message),
         critical: true,
         flushSoon: true,
       });
-      clearInterval(timeoutCheck);
+      monitor.stop();
       if (!activeEntry.protocolTerminalSeen && !activeEntry.terminalSettlement) {
         activeEntry.acceptRuntimeEvents = false;
         void sendStreamEnd({
@@ -3199,125 +2539,14 @@ class ClaudeBridge {
     });
 
     proc.stderr.on('data', (data) => {
-      const text = data.toString().trim();
-      if (text) console.error('[Bridge] Claude stderr:', text);
+      if (data.length) console.error('[Bridge] Claude stderr bytes:', Buffer.byteLength(data));
     });
 
-    // Timeouts:
-    // - Only user-visible progress (text/tool/tool_result/final/error/control) resets the normal watchdog.
-    //   Claude Code may emit endless system/thinking events while no useful response reaches the App.
-    // - `system/api_retry` means Claude Code reached the upstream API and is retrying a provider error.
-    //   Keep it distinct from a local spawn/startup stall so diagnostics point at the gateway/model.
-    // - Tools get a shorter watchdog because a missing tool_result is the most common stuck state.
-    // - Total timeout is disabled by default: long-running tasks with visible progress should keep running
-    //   until the user stops them. Set CHATCC_CLAUDE_TOTAL_TIMEOUT_MS > 0 to enable an operator hard cap.
-    const CLAUDE_FIRST_OUTPUT_TIMEOUT_MS = firstOutputTimeoutMs(routeDiag);
-    const CLAUDE_API_RETRY_STARTUP_TIMEOUT_MS = envMs('CHATCC_CLAUDE_API_RETRY_STARTUP_TIMEOUT_MS', 3 * 60 * 1000);
-    const CLAUDE_IDLE_TIMEOUT_MS = envMs('CHATCC_CLAUDE_IDLE_TIMEOUT_MS', 75 * 1000);
-    const CLAUDE_TOOL_IDLE_TIMEOUT_MS = envMs('CHATCC_CLAUDE_TOOL_IDLE_TIMEOUT_MS', 60 * 1000);
-    const CLAUDE_TOTAL_TIMEOUT_MS = envMs('CHATCC_CLAUDE_TOTAL_TIMEOUT_MS', 0);
-    const startedAt = Date.now();
-    let lastVisibleOutput = startedAt;
-    let visibleOutputReceived = false;
-    let apiRetryDuringStartup = false;
-    const timeoutWarningsSent = new Set();
-    const sendLongRunningWarning = async (code, timeoutMs, message, diagnostics) => {
-      if (!activeEntry.acceptRuntimeEvents || activeEntry.protocolTerminalSeen) return;
-      if (timeoutWarningsSent.has(code)) return;
-      timeoutWarningsSent.add(code);
-      logUploader.collect('WARN', `[ChatTrace] cli_${code.toLowerCase()}_warning`, {
-        tag: 'ChatTrace',
-        request_id: requestId,
-        trace_id: traceId,
-        session_id: sessionID,
-        msg_id: msgID,
-        timeout_ms: timeoutMs,
-        ...diagnostics,
-        critical: true,
-        flushSoon: true,
-      });
-      await this.imClient.sendCustomMessage(replyTo, 'agent_status', {
-        msg_id: msgID,
-        session_id: sessionID,
-        request_id: requestId,
-        status: 'long_running',
-        code,
-        message,
-        timeout_ms: timeoutMs,
-        ...diagnostics,
-      }).catch(() => {});
-    };
-    const timeoutInterval = Math.min(
-      30000,
-      Math.max(10, Math.floor(Math.min(CLAUDE_FIRST_OUTPUT_TIMEOUT_MS, CLAUDE_IDLE_TIMEOUT_MS, CLAUDE_TOOL_IDLE_TIMEOUT_MS) / 2))
-    );
-    timeoutCheck = setInterval(async () => {
-      if (activeEntry.protocolTerminalSeen || activeEntry.terminalSettlement) {
-        clearInterval(timeoutCheck);
-        return;
-      }
-      const now = Date.now();
-      const totalMs = now - startedAt;
-      const idleMs = now - lastVisibleOutput;
-      if (CLAUDE_TOTAL_TIMEOUT_MS > 0 && totalMs > CLAUDE_TOTAL_TIMEOUT_MS) {
-        clearInterval(timeoutCheck);
-        const activeEntry = this._activeProcesses.get(msgID);
-        const diagnostics = diagnosticFields(activeEntry);
-        const error = `Claude 本次回复超过 ${Math.round(CLAUDE_TOTAL_TIMEOUT_MS / 1000)} 秒仍未结束，已中止以避免会话无限卡住。${diagnosticSuffix(activeEntry)}`;
-        console.error(`[Bridge] Claude total timeout (${CLAUDE_TOTAL_TIMEOUT_MS / 1000}s), killing ${msgID}`, diagnosticSuffix(activeEntry));
-        logUploader.collect('ERROR', '[ChatTrace] claude_total_timeout', {
-          tag: 'ChatTrace',
-          request_id: requestId,
-          trace_id: traceId,
-          session_id: sessionID,
-          msg_id: msgID,
-          timeout_ms: CLAUDE_TOTAL_TIMEOUT_MS,
-          ...diagnostics,
-          critical: true,
-          flushSoon: true,
-        });
-        try { await sendStreamEnd({ exit_code: 1, code: 'CLAUDE_TOTAL_TIMEOUT', error, ...diagnostics }); } catch {}
-        try { killProcessGroup(proc, 'SIGKILL'); } catch {}
-      } else if (!visibleOutputReceived && !apiRetryDuringStartup && idleMs > CLAUDE_FIRST_OUTPUT_TIMEOUT_MS) {
-        const activeEntry = this._activeProcesses.get(msgID);
-        const diagnostics = diagnosticFields(activeEntry);
-        const warning = `Claude 启动后 ${Math.round(CLAUDE_FIRST_OUTPUT_TIMEOUT_MS / 1000)} 秒内没有用户可见回复，Agent 将继续等待；如需停止请点击停止按钮。${diagnosticSuffix(activeEntry)}`;
-        await sendLongRunningWarning('CLAUDE_FIRST_OUTPUT_TIMEOUT', CLAUDE_FIRST_OUTPUT_TIMEOUT_MS, warning, diagnostics);
-      } else if (!visibleOutputReceived && apiRetryDuringStartup && totalMs > CLAUDE_API_RETRY_STARTUP_TIMEOUT_MS) {
-        clearInterval(timeoutCheck);
-        const activeEntry = this._activeProcesses.get(msgID);
-        const diagnostics = diagnosticFields(activeEntry);
-        const status = diagnostics.last_api_retry_error_status ? ` ${diagnostics.last_api_retry_error_status}` : '';
-        const retryError = diagnostics.last_api_retry_error ? `：${diagnostics.last_api_retry_error}` : '';
-        const error = `Claude Code 已连接上游模型/API，但持续收到可重试错误${status}${retryError}，${Math.round(CLAUDE_API_RETRY_STARTUP_TIMEOUT_MS / 1000)} 秒内没有用户可见回复，已中止。请检查模型网关、账号额度、限流或模型可用性。${diagnosticSuffix(activeEntry)}`;
-        console.error(`[Bridge] Claude startup API retry timeout (${CLAUDE_API_RETRY_STARTUP_TIMEOUT_MS / 1000}s), killing ${msgID}`, diagnosticSuffix(activeEntry));
-        logUploader.collect('ERROR', '[ChatTrace] claude_startup_api_retry_timeout', {
-          tag: 'ChatTrace',
-          request_id: requestId,
-          trace_id: traceId,
-          session_id: sessionID,
-          msg_id: msgID,
-          timeout_ms: CLAUDE_API_RETRY_STARTUP_TIMEOUT_MS,
-          ...diagnostics,
-          critical: true,
-          flushSoon: true,
-        });
-        try { await sendStreamEnd({ exit_code: 1, code: 'CLAUDE_STARTUP_API_RETRY_TIMEOUT', error, ...diagnostics }); } catch {}
-        try { killProcessGroup(proc, 'SIGKILL'); } catch {}
-      } else if (visibleOutputReceived) {
-        const activeEntry = this._activeProcesses.get(msgID);
-        const diagnostics = diagnosticFields(activeEntry);
-        const pendingTool = isPendingToolState(activeEntry?.lastTool?.state);
-        const timeoutMs = pendingTool ? toolIdleTimeoutMsForEntry(activeEntry, CLAUDE_TOOL_IDLE_TIMEOUT_MS) : CLAUDE_IDLE_TIMEOUT_MS;
-        if (idleMs <= timeoutMs) return;
-        const code = pendingTool ? 'CLAUDE_TOOL_IDLE_TIMEOUT' : 'CLAUDE_IDLE_TIMEOUT';
-        const warning = pendingTool
-          ? `Claude 工具执行超过 ${Math.round(timeoutMs / 1000)} 秒没有返回结果，Agent 将继续等待；如需停止请点击停止按钮。${diagnosticSuffix(activeEntry)}`
-          : `Claude 已开始回复但超过 ${Math.round(CLAUDE_IDLE_TIMEOUT_MS / 1000)} 秒没有新的有效内容，Agent 将继续等待；如需停止请点击停止按钮。${diagnosticSuffix(activeEntry)}`;
-        await sendLongRunningWarning(code, timeoutMs, warning, diagnostics);
-      }
-    }, timeoutInterval);
-    timeoutCheck.unref?.();
+    const monitor = startClaudeTurnMonitor({
+      activeEntry,
+      getActiveEntry: () => this._activeProcesses.get(msgID),
+      sendStatus: payload => this.imClient.sendCustomMessage(replyTo, 'agent_status', payload),
+    });
 
     proc.on('close', (code, signal) => {
       if (activeEntry.finalizationStarted) return;
@@ -3325,7 +2554,7 @@ class ClaudeBridge {
       activeEntry.processCloseSeen = true;
       activeEntry.processCloseCode = code;
       activeEntry.processCloseSignal = signal || '';
-      clearInterval(timeoutCheck);
+      monitor.stop();
       clearLifecycleTimers();
       recordStreamLifecycle('INFO', 'process', 'close');
 
@@ -3488,29 +2717,8 @@ class ClaudeBridge {
     }); // end Promise wrapper
   }
 
-  _parseClaudeEventLine(line, { requestId, traceId, sessionID, msgID } = {}) {
-    try {
-      return JSON.parse(line);
-    } catch (e) {
-      const raw = String(line || '').trim();
-      const rawBytes = Buffer.byteLength(raw, 'utf8');
-      const rawHash = crypto.createHash('sha256').update(raw).digest('hex').slice(0, 16);
-      console.error('[Bridge] Failed to parse Claude event JSON:', e.message, `bytes=${rawBytes}`, `hash=${rawHash}`);
-      logUploader.collect('ERROR', '[ChatTrace] claude_event_parse_failed', {
-        tag: 'ChatTrace',
-        request_id: requestId || '',
-        trace_id: traceId || '',
-        session_id: sessionID || '',
-        msg_id: msgID || '',
-        error: e.message,
-        raw_bytes: rawBytes,
-        raw_hash: rawHash,
-        raw_prefix: raw.slice(0, 500),
-        critical: true,
-        flushSoon: true,
-      });
-      return null;
-    }
+  _parseClaudeEventLine(line, context = {}) {
+    return parseClaudeEventLine(line, context);
   }
 
   async _handleEvent(event, replyTo, msgID, streamBuffer, sessionID, onClaudeSessionId, onSessionTitle, cwd, workspaceRestricted = false, permissions = null, sendStreamEnd = null, requestId = msgID) {
@@ -3619,7 +2827,7 @@ class ClaudeBridge {
         break;
 
       default:
-        console.warn(`[Bridge] Unknown Claude event type: ${originalEvent?.type}`, JSON.stringify(originalEvent).slice(0, 200));
+        console.warn('[Bridge] Unknown Claude event type');
     }
   }
 
@@ -3960,7 +3168,7 @@ class ClaudeBridge {
       try { entry.proc.stdin.end(); } catch {}
     }
 
-    console.log('[Bridge] Completed:', resultText.slice(0, 60));
+    console.log('[Bridge] Completed bytes:', Buffer.byteLength(resultText));
     if (onSessionTitle && resultText) {
       const firstLine = resultText.split('\n').find(l => l.trim()) || '';
       const title = firstLine.slice(0, 80).trim();
@@ -3973,7 +3181,7 @@ class ClaudeBridge {
     await streamBuffer.end();
     const entry = this._activeProcesses.get(msgID);
     const diagnostics = diagnosticFields(entry);
-    const payload = { exit_code: 1, error: normalized.error || 'Unknown error', ...diagnostics };
+    const payload = { exit_code: 1, error: redactDiagnosticText(normalized.error || 'Unknown error'), ...diagnostics };
     if (sendStreamEnd) {
       await sendStreamEnd(payload).catch(() => {});
     } else {
@@ -3991,10 +3199,10 @@ class ClaudeBridge {
       session_id: sessionID,
       msg_id: msgID,
       error: payload.error,
-      error_raw: normalized.rawError || payload.error,
+      error_raw: redactDiagnosticText(normalized.rawError || payload.error),
       ...diagnostics,
     });
-    console.error('[Bridge] Claude error:', normalized.rawError || payload.error);
+    console.error('[Bridge] Claude error:', redactDiagnosticText(normalized.rawError || payload.error));
   }
 
   async _sendMissingFinalAgentText(replyTo, msgID, sessionID, requestId, finalSegmentID, finalText) {
@@ -4311,7 +3519,7 @@ class ClaudeBridge {
     if (resultText && !hasStreamedText) {
       if (resultIsError) {
         const error = normalizeClaudeError(resultText);
-        console.warn('[Bridge] Claude result contains API error:', resultText.slice(0, 200));
+        console.warn('[Bridge] Claude result contains API error:', redactDiagnosticText(resultText).slice(0, 200));
         if (sendStreamEnd) {
           sendStreamEnd({ exit_code: 1, error }).catch(() => {});
         }
@@ -4347,7 +3555,7 @@ class ClaudeBridge {
         try { entry.proc.stdin.end(); } catch {}
       }
     }
-    console.log('[Bridge] Completed:', resultText.slice(0, 60));
+    console.log('[Bridge] Completed bytes:', Buffer.byteLength(resultText));
     if (onSessionTitle && resultText && !resultIsError) {
       const firstLine = resultText.split('\n').find(l => l.trim()) || '';
       const title = firstLine.slice(0, 80).trim();
@@ -4370,7 +3578,7 @@ class ClaudeBridge {
     streamBuffer.flush();
     streamBuffer.end();
     const rawError = event.error || event.message || 'Unknown error';
-    const payload = { exit_code: 1, error: normalizeClaudeError(rawError) };
+    const payload = { exit_code: 1, error: redactDiagnosticText(normalizeClaudeError(rawError)) };
     if (sendStreamEnd) {
       sendStreamEnd(payload).catch(() => {});
     } else {
@@ -4388,9 +3596,9 @@ class ClaudeBridge {
       session_id: sessionID,
       msg_id: msgID,
       error: payload.error,
-      error_raw: rawError,
+      error_raw: redactDiagnosticText(rawError),
     });
-    console.error('[Bridge] Claude error:', rawError);
+    console.error('[Bridge] Claude error:', redactDiagnosticText(rawError));
   }
 }
 

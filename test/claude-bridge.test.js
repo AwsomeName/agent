@@ -53,6 +53,79 @@ describe('ClaudeBridge', () => {
     }
   });
 
+  test.each([
+    [{ behavior: 'allow' }, { behavior: 'allow', updatedInput: {} }],
+    [{ behavior: 'deny', message: null }, { behavior: 'deny', message: 'Tool execution denied' }],
+    [{ behavior: 'allow', updatedInput: { text: 'a\nb' } }, { behavior: 'allow', updatedInput: { text: 'a\nb' } }],
+  ])('both control write paths preserve the exact stream line for %j', async (input, expected) => {
+    const bridge = new ClaudeBridge(createMockIM());
+    const proc = createFakeChildProcess();
+    const line = JSON.stringify({
+      type: 'control_response',
+      response: { subtype: 'success', request_id: 'ctrl', response: expected },
+    }) + '\n';
+    Object.freeze(input);
+    expect(bridge._sendControlResponse(proc, 'ctrl', input)).toBe(true);
+    expect(proc.stdin.read().toString()).toBe(line);
+    await expect(bridge._sendControlResponseCommitted(proc, 'ctrl', input)).resolves.toEqual({
+      ok: true, delivered: true, code: 'CONTROL_ACCEPTED', retryable: false,
+    });
+    expect(proc.stdin.read().toString()).toBe(line);
+  });
+
+  test('a late stdin acknowledgement cannot turn a timed-out control write into success', async () => {
+    jest.useFakeTimers();
+    try {
+      const bridge = new ClaudeBridge(createMockIM());
+      let acknowledge;
+      const stdin = { writable: true, write(line, callback) { acknowledge = callback; } };
+      const pending = bridge._sendControlResponseCommitted({ stdin }, 'ctrl', { behavior: 'deny' });
+      jest.advanceTimersByTime(500);
+      acknowledge();
+      await expect(pending).resolves.toEqual({
+        ok: false, delivered: false, code: 'CONTROL_RESPONSE_WRITE_FAILED', retryable: true,
+        message: 'Timed out while writing control_response to Claude stdin.',
+      });
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test('quiet CLI turns warn once per phase, keep running and stop warning on result', async () => {
+    const im = createMockIM();
+    const proc = createFakeChildProcess();
+    const bridge = new ClaudeBridge(im, { spawn: () => proc });
+    const collect = jest.spyOn(logUploader, 'collect').mockImplementation(() => {});
+    jest.useFakeTimers();
+    const run = bridge._spawnClaude('msg', 'owner', 'hello', 'session', {
+      requestId: 'request', traceId: 'trace',
+    });
+    try {
+      const emit = event => proc.stdout.write(JSON.stringify(event) + '\n');
+      const warnings = () => im.messages.filter(m => m.ccType === 'agent_status').map(m => m.payload.code);
+      jest.advanceTimersByTime(180000);
+      expect(warnings()).toEqual(['CLAUDE_FIRST_OUTPUT_TIMEOUT']);
+      emit({ type: 'assistant', message: { content: [{ type: 'text', text: 'working' }] } });
+      jest.advanceTimersByTime(240000);
+      expect(warnings()).toEqual(['CLAUDE_FIRST_OUTPUT_TIMEOUT', 'CLAUDE_IDLE_TIMEOUT']);
+      expect(collect).toHaveBeenCalledWith('WARN', '[ChatTrace] cli_claude_idle_timeout_warning',
+        expect.objectContaining({
+          request_id: 'request', trace_id: 'trace', session_id: 'session', msg_id: 'msg',
+          timeout_ms: 75000, last_event_type: 'assistant', critical: true, flushSoon: true,
+        }));
+      expect(proc.kill).not.toHaveBeenCalled();
+      emit({ type: 'result', result: 'done' });
+      proc.emit('exit', 0);
+      jest.advanceTimersByTime(180000);
+      expect(warnings()).toHaveLength(2);
+    } finally {
+      proc.emit('close', 0);
+      jest.useRealTimers();
+      collect.mockRestore();
+      await run;
+    }
+  });
+
   test('getQueueStatus returns initial state', () => {
     const im = createMockIM();
     const bridge = new ClaudeBridge(im);

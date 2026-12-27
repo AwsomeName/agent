@@ -1,4 +1,3 @@
-const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
@@ -15,18 +14,22 @@ const {
   resolveMarkdownWorkspace,
 } = require('./markdown-path-policy');
 const { workspaceID } = require('./workspace-discovery');
+const {
+  RESPONSE_TYPE, codedError, clone, safeErrorCode, safeMessage, terminalFromOperation,
+  terminalFromUnexpected, errorTerminal, renderTerminal, renderError, sanitizeFileMutationResponse,
+} = require('./file-mutation-outcome');
+const {
+  sha256, isMissing, observedIdentity, markdownIdentityToken, sameIdentity,
+  observeFile, successWitness, postMutationFailure,
+} = require('./file-mutation-witness');
+const {
+  closeHandle, syncDirectory, executeMarkdownSave, mutateWrite, mutateCreateFile,
+} = require('./file-mutation-atomic');
 
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_MARKDOWN_BYTES = 256 * 1024;
 const DEFAULT_ENTRY_LIMIT = 10000;
 const EXPIRATION_SKEW_MS = 5 * 60 * 1000;
-const RESPONSE_TYPE = Object.freeze({
-  write: 'file_write_response',
-  create_file: 'file_create_response',
-  create_directory: 'file_create_response',
-  rename: 'file_rename_response',
-  delete: 'file_delete_response',
-});
 const DETERMINISTIC_FAILURES = new Set([
   'FILE_ALREADY_EXISTS',
   'FILE_CONTENT_CONFLICT',
@@ -47,97 +50,9 @@ const RETRYABLE_INTENT_FAILURES = new Set([
   'FILE_SENSITIVE_CONFIRMATION_REQUIRED',
   'FILE_WORKSPACE_DENIED',
 ]);
-const WIRE_COMMON_FIELDS = Object.freeze([
-  'request_id',
-  'trace_id',
-  'operation_id',
-  'operation_created_at',
-  'operation_expires_at',
-  'agent_id',
-  'session_id',
-  'workspace_id',
-  'status',
-  'replayed',
-  'disk_state',
-]);
-const WIRE_SUCCESS_FIELDS = Object.freeze({
-  file_write_response: ['operation', 'path', 'size', 'sha256', 'previous_sha256'],
-  file_create_response: ['operation', 'path', 'kind', 'size', 'sha256'],
-  file_rename_response: ['operation', 'source_path', 'destination_path', 'kind'],
-  file_delete_response: ['operation', 'path', 'kind', 'recursive', 'deleted_entries'],
-});
-
-function codedError(code, message, options = {}) {
-  const error = new Error(message);
-  error.code = code;
-  error.retryable = options.retryable === true;
-  error.diskState = options.diskState || 'unchanged';
-  if (options.cause) error.cause = options.cause;
-  return error;
-}
-
-function clone(value) {
-  return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
-}
-
-function sha256(value) {
-  return crypto.createHash('sha256').update(value).digest('hex');
-}
 
 function authorizationHash(authorization) {
   return sha256(Buffer.from(canonicalizeJCS(authorization), 'utf8'));
-}
-
-function isMissing(error) {
-  return error?.code === 'ENOENT';
-}
-
-function safeErrorCode(error, fallback = 'FILE_MUTATION_FAILED') {
-  return typeof error?.code === 'string' && /^FILE_[A-Z0-9_]+$/.test(error.code)
-    ? error.code
-    : fallback;
-}
-
-function safeMessage(error, fallback) {
-  const value = String(error?.message || fallback || 'File mutation failed');
-  return value.slice(0, 1024);
-}
-
-function observedIdentity(stat) {
-  const mtime = typeof stat.mtimeNs === 'bigint'
-    ? stat.mtimeNs.toString()
-    : String(Math.trunc(Number(stat.mtimeMs || 0) * 1000000));
-  return [
-    `dev=${String(stat.dev)}`,
-    `ino=${String(stat.ino)}`,
-    `mode=${String(stat.mode)}`,
-    `size=${String(stat.size)}`,
-    `mtime_ns=${mtime}`,
-  ].join(';').slice(0, 512);
-}
-
-function markdownIdentityToken(workspaceIDValue, relativePath, stat, contentSha256) {
-  return sha256(Buffer.from(JSON.stringify({
-    workspace_id: workspaceIDValue,
-    path: relativePath,
-    dev: String(stat.dev),
-    ino: String(stat.ino),
-    mode: String(stat.mode),
-    size: String(stat.size),
-    nlink: String(stat.nlink),
-    mtime_ms: String(stat.mtimeMs),
-    ctime_ms: String(stat.ctimeMs),
-    content_sha256: contentSha256,
-  }), 'utf8'));
-}
-
-function sameIdentity(left, right) {
-  return left && right
-    && left.dev === right.dev
-    && left.ino === right.ino
-    && left.mode === right.mode
-    && left.size === right.size
-    && Number(left.mtimeMs) === Number(right.mtimeMs);
 }
 
 function strictBase64(value) {
@@ -147,19 +62,6 @@ function strictBase64(value) {
     throw codedError('FILE_ENCODING_INVALID', 'content_base64 is not canonical Base64');
   }
   return Buffer.from(value, 'base64');
-}
-
-async function closeHandle(handle, originalError = null) {
-  if (!handle) return;
-  try {
-    await handle.close();
-  } catch (closeError) {
-    if (originalError) {
-      originalError.closeError = closeError;
-      return;
-    }
-    throw closeError;
-  }
 }
 
 class FileMutationExecutor {
@@ -216,7 +118,10 @@ class FileMutationExecutor {
     }
     const task = this._enqueueWorkspace(
       prepared.workspace,
-      () => this._executeMarkdownSave(prepared)
+      () => executeMarkdownSave(prepared, {
+        io: this.io,
+        faultInjector: (stage, details) => this.faultInjector(stage, details),
+      })
     );
     this.inflight.add(task);
     task.then(
@@ -226,97 +131,23 @@ class FileMutationExecutor {
     return task;
   }
 
-  async _executeMarkdownSave(prepared) {
-    const conflict = () => ({
-      status: 'conflict',
-      code: 'FILE_CONTENT_CONFLICT',
-      disk_state: 'unchanged',
-    });
-    let handle = null;
-    let temporary = '';
-    let renamed = false;
-    try {
-      const initial = await prepared.revalidate();
-      if (initial.sha256 !== prepared.expectedSha256
-        || initial.fileIdentity !== prepared.expectedFileIdentity) {
-        return conflict();
-      }
-
-      const parent = path.dirname(initial.lexical);
-      temporary = path.join(
-        parent,
-        `.chatcc-markdown-${process.pid}-${crypto.randomUUID()}.tmp`
-      );
-      handle = await this.io.open(temporary, 'wx', 0o600);
-      await handle.writeFile(prepared.content);
-      await handle.chmod(initial.stat.mode & 0o777);
-      await handle.sync();
-      await closeHandle(handle);
-      handle = null;
-      await this.faultInjector('markdown_after_temp_fsync', { prepared, temporary });
-
-      const beforeCommit = await prepared.revalidate();
-      if (beforeCommit.sha256 !== prepared.expectedSha256
-        || beforeCommit.fileIdentity !== prepared.expectedFileIdentity) {
-        await this.io.unlink(temporary).catch(() => {});
-        temporary = '';
-        return conflict();
-      }
-
-      await this.io.rename(temporary, beforeCommit.lexical);
-      renamed = true;
-      temporary = '';
-      await this.faultInjector('markdown_after_rename', { prepared });
-      await this._syncDirectory(parent);
-
-      const post = await prepared.revalidate();
-      if (post.sha256 !== prepared.contentSha256) {
-        throw codedError(
-          'FILE_MUTATION_STATE_UNCERTAIN',
-          'Saved Markdown content could not be verified',
-          { diskState: 'unknown' }
-        );
-      }
-      return {
-        status: 'saved',
-        disk_state: 'changed',
-        previous_sha256: prepared.expectedSha256,
-        content_sha256: prepared.contentSha256,
-        total_bytes: prepared.content.length,
-        file_identity: post.fileIdentity,
-      };
-    } catch (error) {
-      await closeHandle(handle, error);
-      if (temporary) await this.io.unlink(temporary).catch(() => {});
-      if (error?.code === 'FILE_CONTENT_CONFLICT') return conflict();
-      return {
-        status: 'error',
-        code: renamed
-          ? 'FILE_MUTATION_STATE_UNCERTAIN'
-          : safeErrorCode(error),
-        message: safeMessage(error, 'Markdown save failed'),
-        disk_state: renamed ? 'unknown' : 'unchanged',
-      };
-    }
-  }
-
   async prepareTransfer(request, context) {
     let prepared;
     try {
       prepared = await this._prepare(request, context);
       if (prepared.replayOnly) {
         return {
-          terminal: this._renderTerminal(
+          terminal: renderTerminal(
             request,
             prepared,
-            this._terminalFromOperation(prepared.prior, true),
+            terminalFromOperation(prepared.prior, true),
             true
           ),
         };
       }
       if (prepared.prior) {
         return {
-          terminal: this._renderError(request, codedError(
+          terminal: renderError(request, codedError(
             'FILE_MUTATION_STATE_UNCERTAIN',
             'The operation already has durable non-terminal state',
             { diskState: 'unknown' }
@@ -325,7 +156,7 @@ class FileMutationExecutor {
       }
       if (request.operation === 'create_file' && !this._createFileAdapterAvailable()) {
         return {
-          terminal: this._renderError(request, codedError(
+          terminal: renderError(request, codedError(
             'FILE_MUTATION_UNAVAILABLE',
             String(
               this.createFileAdapter.reason
@@ -339,7 +170,7 @@ class FileMutationExecutor {
         : await this._preflightTransferCreate(prepared);
       if (preflight.failure) {
         return {
-          terminal: this._renderTerminal(request, prepared, preflight.failure, false),
+          terminal: renderTerminal(request, prepared, preflight.failure, false),
         };
       }
       await this._revalidateAuthorization(prepared);
@@ -351,7 +182,7 @@ class FileMutationExecutor {
         workspace: prepared.workspace,
       };
     } catch (error) {
-      return { terminal: this._renderError(request, error) };
+      return { terminal: renderError(request, error) };
     }
   }
 
@@ -360,28 +191,28 @@ class FileMutationExecutor {
     try {
       prepared = await this._prepare(request, context);
     } catch (error) {
-      return this._renderError(request, error);
+      return renderError(request, error);
     }
     try {
       await this._maintainExpiredIntents();
     } catch (error) {
-      return this._renderError(request, error);
+      return renderError(request, error);
     }
 
     const existing = this.activeOperations.get(prepared.operationKey);
     if (existing) {
       if (existing.fingerprint !== prepared.fingerprint.sha256) {
-        return this._renderError(request, codedError(
+        return renderError(request, codedError(
           'FILE_IDEMPOTENCY_CONFLICT',
           'operation_id is already active with a different fingerprint'
         ));
       }
       const terminal = await existing.promise;
-      return this._renderTerminal(request, prepared, terminal, terminal.replayed === true);
+      return renderTerminal(request, prepared, terminal, terminal.replayed === true);
     }
 
     const run = this._enqueueWorkspace(prepared.workspace, () => this._executePrepared(prepared))
-      .catch(error => this._terminalFromUnexpected(error));
+      .catch(terminalFromUnexpected);
     this.activeOperations.set(prepared.operationKey, {
       fingerprint: prepared.fingerprint.sha256,
       promise: run,
@@ -392,7 +223,7 @@ class FileMutationExecutor {
       }
     });
     const terminal = await run;
-    return this._renderTerminal(request, prepared, terminal, terminal.replayed === true);
+    return renderTerminal(request, prepared, terminal, terminal.replayed === true);
   }
 
   async shutdown() {
@@ -720,25 +551,25 @@ class FileMutationExecutor {
   }
 
   async _executePrepared(prepared) {
-    if (prepared.replayOnly) return this._terminalFromOperation(prepared.prior, true);
+    if (prepared.replayOnly) return terminalFromOperation(prepared.prior, true);
 
     let current = this.stateStore.getOperation(prepared.operationKey);
     if (current && current.fingerprint_sha256 !== prepared.fingerprint.sha256) {
-      return this._errorTerminal(
+      return errorTerminal(
         'FILE_IDEMPOTENCY_CONFLICT',
         'operation_id was already used with different semantics',
         false,
         'unchanged'
       );
     }
-    if (current?.state === 'receipt') return this._terminalFromOperation(current, true);
+    if (current?.state === 'receipt') return terminalFromOperation(current, true);
     if (current?.state === 'applied_witness') {
       try {
         await this.stateStore.appendReceipt(prepared.operationKey);
         current = this.stateStore.getOperation(prepared.operationKey);
-        return this._terminalFromOperation(current, true);
+        return terminalFromOperation(current, true);
       } catch (error) {
-        return this._errorTerminal(
+        return errorTerminal(
           'FILE_RECEIPT_PERSIST_FAILED',
           safeMessage(error, 'Failed to persist terminal receipt'),
           true,
@@ -750,7 +581,7 @@ class FileMutationExecutor {
       return this._recoverIntent(prepared, current);
     }
     if (Number(this.now()) > prepared.request.operation_expires_at + EXPIRATION_SKEW_MS) {
-      return this._errorTerminal(
+      return errorTerminal(
         'FILE_OPERATION_EXPIRED',
         'File mutation operation has expired',
         false,
@@ -758,7 +589,7 @@ class FileMutationExecutor {
       );
     }
     if (prepared.request.operation === 'rename' && !this._renameAdapterAvailable()) {
-      return this._errorTerminal(
+      return errorTerminal(
         'FILE_MUTATION_UNAVAILABLE',
         String(this.renameAdapter.reason || 'Native no-replace rename adapter is unavailable'),
         false,
@@ -766,7 +597,7 @@ class FileMutationExecutor {
       );
     }
     if (prepared.request.operation === 'create_file' && !this._createFileAdapterAvailable()) {
-      return this._errorTerminal(
+      return errorTerminal(
         'FILE_MUTATION_UNAVAILABLE',
         String(
           this.createFileAdapter.reason
@@ -785,7 +616,7 @@ class FileMutationExecutor {
       preflight = DETERMINISTIC_FAILURES.has(code)
         ? this._failedPreflight(code, safeMessage(error, 'File mutation preflight failed'))
         : null;
-      if (!preflight) return this._terminalFromUnexpected(error);
+      if (!preflight) return terminalFromUnexpected(error);
     }
     if (preflight.failure && !DETERMINISTIC_FAILURES.has(preflight.failure.code)) {
       return preflight.failure;
@@ -793,7 +624,7 @@ class FileMutationExecutor {
     try {
       await this._revalidateAuthorization(prepared);
     } catch (error) {
-      return this._terminalFromUnexpected(error);
+      return terminalFromUnexpected(error);
     }
 
     const intent = this._intent(prepared, preflight);
@@ -802,14 +633,14 @@ class FileMutationExecutor {
       await this.faultInjector('after_intent', { prepared, preflight });
     } catch (error) {
       if (this.stateStore.getOperation(prepared.operationKey)?.state === 'intent') {
-        return this._errorTerminal(
+        return errorTerminal(
           'FILE_MUTATION_STATE_UNCERTAIN',
           safeMessage(error, 'Intent was persisted but execution did not complete'),
           false,
           'unknown'
         );
       }
-      return this._terminalFromUnexpected(error);
+      return terminalFromUnexpected(error);
     }
 
     if (preflight.failure) {
@@ -829,9 +660,9 @@ class FileMutationExecutor {
     } catch (error) {
       const code = safeErrorCode(error);
       if (RETRYABLE_INTENT_FAILURES.has(code) && error?.diskState === 'unchanged') {
-        return this._errorTerminal(code, safeMessage(error), true, 'unchanged');
+        return errorTerminal(code, safeMessage(error), true, 'unchanged');
       }
-      return this._errorTerminal(
+      return errorTerminal(
         'FILE_MUTATION_STATE_UNCERTAIN',
         safeMessage(error, 'Mutation outcome could not be proven'),
         false,
@@ -843,7 +674,7 @@ class FileMutationExecutor {
       await this.stateStore.appendAppliedWitness(prepared.operationKey, outcome.witness);
       await this.faultInjector('after_witness', { prepared, preflight, outcome });
     } catch (error) {
-      return this._errorTerminal(
+      return errorTerminal(
         'FILE_MUTATION_STATE_UNCERTAIN',
         safeMessage(error, 'Mutation changed disk but witness persistence failed'),
         false,
@@ -856,14 +687,14 @@ class FileMutationExecutor {
       await this.stateStore.appendReceipt(prepared.operationKey);
       await this.faultInjector('after_receipt', { prepared, preflight, outcome });
     } catch (error) {
-      return this._errorTerminal(
+      return errorTerminal(
         'FILE_RECEIPT_PERSIST_FAILED',
         safeMessage(error, 'Mutation receipt persistence failed'),
         true,
         outcome.witness.disk_state === 'changed' ? 'changed' : 'unknown'
       );
     }
-    return this._terminalFromOperation(
+    return terminalFromOperation(
       this.stateStore.getOperation(prepared.operationKey),
       false
     );
@@ -976,7 +807,7 @@ class FileMutationExecutor {
             'unchanged'
           );
         }
-        return this._errorTerminal(
+        return errorTerminal(
           'FILE_MUTATION_FAILED',
           'Durable intent was not applied; retry the same operation_id after reloading state',
           true,
@@ -994,7 +825,7 @@ class FileMutationExecutor {
         'unknown'
       );
     }
-    return this._errorTerminal(
+    return errorTerminal(
       'FILE_MUTATION_STATE_UNCERTAIN',
       'Durable intent exists and the unchanged pre-state cannot be proven',
       false,
@@ -1028,9 +859,9 @@ class FileMutationExecutor {
         } finally {
           await closeHandle(recoveryHandle);
         }
-        await this._syncDirectory(path.dirname(target.lexical));
-        const post = await this._observeFile(target.lexical);
-        const witness = this._successWitness(prepared, {
+        await syncDirectory(this.io, path.dirname(target.lexical));
+        const post = await observeFile(this.io, target.lexical);
+        const witness = successWitness(prepared, {
           operation: 'write',
           path: prepared.request.path,
           size: prepared.request.total_bytes,
@@ -1042,7 +873,7 @@ class FileMutationExecutor {
         });
         await this.stateStore.appendAppliedWitness(prepared.operationKey, witness);
         await this.stateStore.appendReceipt(prepared.operationKey);
-        return this._terminalFromOperation(
+        return terminalFromOperation(
           this.stateStore.getOperation(prepared.operationKey),
           true
         );
@@ -1057,7 +888,7 @@ class FileMutationExecutor {
         && currentIdentity === prepared.request.expected_file_identity) {
         return this._persistPremutationFailure(
           prepared,
-          this._errorTerminal(
+          errorTerminal(
             'FILE_MUTATION_NOT_APPLIED',
             'Durable Markdown intent was proven not to have changed the file',
             false,
@@ -1081,7 +912,7 @@ class FileMutationExecutor {
           'unknown'
         );
       }
-      return this._errorTerminal(
+      return errorTerminal(
         'FILE_MUTATION_RECOVERY_PENDING',
         safeMessage(error, 'Markdown commit recovery is temporarily unavailable'),
         true,
@@ -1105,12 +936,12 @@ class FileMutationExecutor {
         receipt,
         { recordedAt: Number(this.now()) }
       );
-      return this._terminalFromOperation(
+      return terminalFromOperation(
         this.stateStore.getOperation(prepared.operationKey),
         false
       );
     } catch (error) {
-      return this._errorTerminal(
+      return errorTerminal(
         'FILE_MUTATION_STATE_UNCERTAIN',
         safeMessage(error, 'Failed to persist expired intent recovery'),
         false,
@@ -1261,12 +1092,12 @@ class FileMutationExecutor {
         message: terminal.message,
         retryable: false,
       });
-      return this._terminalFromOperation(
+      return terminalFromOperation(
         this.stateStore.getOperation(prepared.operationKey),
         false
       );
     } catch (error) {
-      return this._errorTerminal(
+      return errorTerminal(
         'FILE_MUTATION_STATE_UNCERTAIN',
         safeMessage(error, 'Failed to persist deterministic mutation failure'),
         false,
@@ -1507,7 +1338,7 @@ class FileMutationExecutor {
 
   _failedPreflight(code, message, preState = {}) {
     return {
-      failure: this._errorTerminal(code, message, false, 'unchanged'),
+      failure: errorTerminal(code, message, false, 'unchanged'),
       preState,
     };
   }
@@ -1774,9 +1605,16 @@ class FileMutationExecutor {
   async _mutate(prepared, preflight) {
     switch (prepared.request.operation) {
       case 'write':
-        return this._mutateWrite(prepared, preflight);
+        return mutateWrite(prepared, preflight, {
+          io: this.io,
+          recheck: () => this._recheckExisting(prepared, preflight.target, 'write'),
+        });
       case 'create_file':
-        return this._mutateCreateFile(prepared, preflight);
+        return mutateCreateFile(prepared, preflight, {
+          io: this.io,
+          createFileAdapter: this.createFileAdapter,
+          recheckMissing: operation => this._recheckMissing(prepared, preflight.target, operation),
+        });
       case 'create_directory':
         return this._mutateCreateDirectory(prepared, preflight);
       case 'rename':
@@ -1801,235 +1639,13 @@ class FileMutationExecutor {
     return stat;
   }
 
-  async _mutateWrite(prepared, preflight) {
-    let currentStat = await this._recheckExisting(prepared, preflight.target, 'write');
-    const current = await this.io.readFile(preflight.target.canonical);
-    if (sha256(current) !== preflight.currentHash) {
-      return {
-        premutationFailure: this._errorTerminal(
-          'FILE_CONTENT_CONFLICT',
-          'File content changed before mutation',
-          false,
-          'unchanged'
-        ),
-      };
-    }
-    if (prepared.authorization.scope === 'paired_workspace_markdown'
-      && (Number(currentStat.nlink) !== 1
-        || markdownIdentityToken(
-          prepared.authorization.workspace_id,
-          prepared.request.path,
-          currentStat,
-          preflight.currentHash
-        ) !== prepared.request.expected_file_identity)) {
-      return {
-        premutationFailure: this._errorTerminal(
-          'FILE_CONTENT_CONFLICT',
-          'Markdown file identity changed before mutation',
-          false,
-          'unchanged'
-        ),
-      };
-    }
-    const parent = path.dirname(preflight.target.lexical);
-    const temporary = path.join(
-      parent,
-      `.chatcc-mutation-${process.pid}-${crypto.randomUUID()}.tmp`
-    );
-    let handle = null;
-    let renamed = false;
-    try {
-      handle = await this.io.open(temporary, 'wx', 0o600);
-      await handle.writeFile(preflight.content);
-      await handle.chmod(preflight.target.stat.mode & 0o777);
-      await handle.sync();
-      await closeHandle(handle);
-      handle = null;
-      currentStat = await this._recheckExisting(prepared, preflight.target, 'write');
-      if (prepared.authorization.scope === 'paired_workspace_markdown') {
-        const beforeRename = await this.io.readFile(preflight.target.canonical);
-        const beforeRenameHash = sha256(beforeRename);
-        if (Number(currentStat.nlink) !== 1
-          || beforeRenameHash !== prepared.request.expected_sha256
-          || markdownIdentityToken(
-            prepared.authorization.workspace_id,
-            prepared.request.path,
-            currentStat,
-            beforeRenameHash
-          ) !== prepared.request.expected_file_identity) {
-          throw codedError(
-            'FILE_CONTENT_CONFLICT',
-            'Markdown content changed before atomic replacement',
-            { diskState: 'unchanged' }
-          );
-        }
-      }
-      await this.io.rename(temporary, preflight.target.lexical);
-      renamed = true;
-      await this._syncDirectory(parent);
-    } catch (error) {
-      await closeHandle(handle, error);
-      if (!renamed) {
-        try {
-          await this.io.unlink(temporary);
-        } catch (cleanupError) {
-          if (!isMissing(cleanupError)) {
-            error.cleanupError = cleanupError;
-            error.message = `${error.message}; temporary cleanup failed (${cleanupError.code || 'error'})`;
-          }
-        }
-      }
-      if (renamed) {
-        return this._postMutationFailure(prepared, preflight, error, {
-          file_fsync: 'ok',
-          parent_fsync: 'failed',
-        });
-      }
-      if (error.code === 'FILE_CONTENT_CONFLICT') {
-        return {
-          premutationFailure: this._errorTerminal(
-            'FILE_CONTENT_CONFLICT',
-            safeMessage(error, 'Markdown content changed before mutation'),
-            false,
-            'unchanged'
-          ),
-        };
-      }
-      throw error;
-    }
-    const post = await this._observeFile(preflight.target.lexical);
-    return {
-      witness: this._successWitness(prepared, {
-        operation: 'write',
-        path: prepared.request.path,
-        size: preflight.content.length,
-        sha256: prepared.request.content_sha256,
-        previous_sha256: prepared.request.expected_sha256,
-      }, { target: post }, { file_fsync: 'ok', parent_fsync: 'ok' }),
-    };
-  }
-
-  async _mutateCreateFile(prepared, preflight) {
-    try {
-      await this._recheckMissing(prepared, preflight.target, 'create_file');
-    } catch (error) {
-      if (error.code === 'FILE_ALREADY_EXISTS') {
-        return {
-          premutationFailure: this._errorTerminal(
-            'FILE_ALREADY_EXISTS',
-            'Create target appeared before exclusive create',
-            false,
-            'unchanged'
-          ),
-        };
-      }
-      throw error;
-    }
-    let staging = null;
-    let handle = null;
-    let fileSynced = false;
-    let published = false;
-    try {
-      staging = await this.createFileAdapter.createStaging({
-        parent_path: path.dirname(preflight.target.lexical),
-        operation_id: prepared.request.operation_id,
-        mode: 0o600,
-      });
-      if (!staging || !staging.handle) {
-        throw codedError(
-          'FILE_MUTATION_UNAVAILABLE',
-          'Create-file adapter did not return an owned staging handle',
-          { diskState: 'unchanged' }
-        );
-      }
-      handle = staging.handle;
-      await handle.writeFile(preflight.content);
-      await handle.sync();
-      fileSynced = true;
-      await closeHandle(handle);
-      handle = null;
-      await this._recheckMissing(prepared, preflight.target, 'create_file_publish');
-      await this.createFileAdapter.publishNoReplace(
-        staging,
-        preflight.target.lexical
-      );
-      published = true;
-      await this._syncDirectory(path.dirname(preflight.target.lexical));
-    } catch (error) {
-      await closeHandle(handle, error);
-      if (staging && !published) {
-        const cleanup = await this._discardOwnedCreateStaging(staging);
-        if (error.code === 'EEXIST' && cleanup.proven) {
-          return {
-            premutationFailure: this._errorTerminal(
-              'FILE_ALREADY_EXISTS',
-              'Create target appeared before atomic no-replace publication',
-              false,
-              'unchanged'
-            ),
-          };
-        }
-        if (cleanup.proven) {
-          return {
-            retryableUnchanged: this._errorTerminal(
-              'FILE_ATOMIC_WRITE_FAILED',
-              safeMessage(error, 'Staged create failed before atomic publication'),
-              true,
-              'unchanged'
-            ),
-          };
-        }
-        throw codedError(
-          'FILE_MUTATION_STATE_UNCERTAIN',
-          `Owned create staging cleanup was not proven: ${safeMessage(cleanup.error)}`,
-          { cause: cleanup.error, diskState: 'unknown' }
-        );
-      }
-      if (published) {
-        return this._postMutationFailure(prepared, preflight, error, {
-          file_fsync: fileSynced ? 'ok' : 'failed',
-          parent_fsync: 'failed',
-        });
-      }
-      throw error;
-    }
-    const post = await this._observeFile(preflight.target.lexical);
-    return {
-      witness: this._successWitness(prepared, {
-        operation: 'create',
-        path: prepared.request.path,
-        kind: 'file',
-        size: preflight.content.length,
-        sha256: prepared.request.content_sha256,
-      }, { target: post }, { file_fsync: 'ok', parent_fsync: 'ok' }),
-    };
-  }
-
-  async _discardOwnedCreateStaging(staging) {
-    try {
-      const result = await this.createFileAdapter.discardOwned(staging);
-      if (result?.proven !== true || result?.parent_synced !== true) {
-        return {
-          proven: false,
-          error: codedError(
-            'FILE_MUTATION_STATE_UNCERTAIN',
-            'Create-file adapter could not prove owned staging cleanup'
-          ),
-        };
-      }
-      return { proven: true };
-    } catch (error) {
-      return { proven: false, error };
-    }
-  }
-
   async _mutateCreateDirectory(prepared, preflight) {
     try {
       await this._recheckMissing(prepared, preflight.target, 'create_directory');
     } catch (error) {
       if (error.code === 'FILE_ALREADY_EXISTS') {
         return {
-          premutationFailure: this._errorTerminal(
+          premutationFailure: errorTerminal(
             'FILE_ALREADY_EXISTS',
             'Create target appeared before mkdir',
             false,
@@ -2043,11 +1659,11 @@ class FileMutationExecutor {
     try {
       await this.io.mkdir(preflight.target.lexical, { recursive: false, mode: 0o700 });
       created = true;
-      await this._syncDirectory(path.dirname(preflight.target.lexical));
+      await syncDirectory(this.io, path.dirname(preflight.target.lexical));
     } catch (error) {
       if (error.code === 'EEXIST' && !created) {
         return {
-          premutationFailure: this._errorTerminal(
+          premutationFailure: errorTerminal(
             'FILE_ALREADY_EXISTS',
             'Create target appeared before mkdir',
             false,
@@ -2056,7 +1672,7 @@ class FileMutationExecutor {
         };
       }
       if (created) {
-        return this._postMutationFailure(prepared, preflight, error, {
+        return postMutationFailure(this.io, prepared, preflight, error, {
           parent_fsync: 'failed',
         });
       }
@@ -2064,7 +1680,7 @@ class FileMutationExecutor {
     }
     const stat = await this.io.lstat(preflight.target.lexical);
     return {
-      witness: this._successWitness(prepared, {
+      witness: successWitness(prepared, {
         operation: 'create',
         path: prepared.request.path,
         kind: 'directory',
@@ -2123,7 +1739,7 @@ class FileMutationExecutor {
       if (!renamed && error.code === 'EEXIST') {
         await this._proveRenameUnchanged(prepared, preflight, { destinationMayExist: true });
         return {
-          premutationFailure: this._errorTerminal(
+          premutationFailure: errorTerminal(
             'FILE_ALREADY_EXISTS',
             'Rename destination appeared',
             false,
@@ -2134,7 +1750,7 @@ class FileMutationExecutor {
       if (!renamed && error.code === 'EXDEV') {
         await this._proveRenameUnchanged(prepared, preflight);
         return {
-          premutationFailure: this._errorTerminal(
+          premutationFailure: errorTerminal(
             'FILE_CROSS_DEVICE_RENAME',
             'Cross-device rename is not supported',
             false,
@@ -2145,7 +1761,7 @@ class FileMutationExecutor {
       if (!renamed && ['ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EINVAL'].includes(error.code)) {
         await this._proveRenameUnchanged(prepared, preflight);
         return {
-          premutationFailure: this._errorTerminal(
+          premutationFailure: errorTerminal(
             'FILE_RENAME_UNSUPPORTED',
             'Native no-replace rename is unavailable on this filesystem',
             false,
@@ -2158,10 +1774,10 @@ class FileMutationExecutor {
     const sourceParent = path.dirname(preflight.source.lexical);
     const destinationParent = path.dirname(preflight.destination.lexical);
     try {
-      await this._syncDirectory(sourceParent);
-      if (destinationParent !== sourceParent) await this._syncDirectory(destinationParent);
+      await syncDirectory(this.io, sourceParent);
+      if (destinationParent !== sourceParent) await syncDirectory(this.io, destinationParent);
     } catch (error) {
-      return this._postMutationFailure(prepared, preflight, error, {
+      return postMutationFailure(this.io, prepared, preflight, error, {
         source_parent_fsync: 'failed',
         destination_parent_fsync: 'failed',
       });
@@ -2173,9 +1789,9 @@ class FileMutationExecutor {
         kind: 'directory',
         post_identity: observedIdentity(destinationStat),
       }
-      : await this._observeFile(preflight.destination.lexical);
+      : await observeFile(this.io, preflight.destination.lexical);
     return {
-      witness: this._successWitness(prepared, {
+      witness: successWitness(prepared, {
         operation: 'rename',
         source_path: prepared.request.source_path,
         destination_path: prepared.request.destination_path,
@@ -2228,7 +1844,7 @@ class FileMutationExecutor {
       const bytes = await this.io.readFile(preflight.target.lexical);
       if (sha256(bytes) !== preflight.currentHash) {
         return {
-          premutationFailure: this._errorTerminal(
+          premutationFailure: errorTerminal(
             'FILE_CONTENT_CONFLICT',
             'File content changed before delete',
             false,
@@ -2245,17 +1861,17 @@ class FileMutationExecutor {
         await this.io.unlink(preflight.target.lexical);
       }
       deleted = true;
-      await this._syncDirectory(path.dirname(preflight.target.lexical));
+      await syncDirectory(this.io, path.dirname(preflight.target.lexical));
     } catch (error) {
       if (deleted) {
-        return this._postMutationFailure(prepared, preflight, error, {
+        return postMutationFailure(this.io, prepared, preflight, error, {
           parent_fsync: 'failed',
         });
       }
       throw error;
     }
     return {
-      witness: this._successWitness(prepared, {
+      witness: successWitness(prepared, {
         operation: 'delete',
         path: prepared.request.path,
         kind: preflight.kind,
@@ -2266,257 +1882,6 @@ class FileMutationExecutor {
       }, { parent_fsync: 'ok' }),
     };
   }
-
-  async _observeFile(target) {
-    const [stat, bytes] = await Promise.all([
-      this.io.lstat(target),
-      this.io.readFile(target),
-    ]);
-    return {
-      exists: true,
-      kind: 'file',
-      post_identity: observedIdentity(stat),
-      size: bytes.length,
-      sha256: sha256(bytes),
-    };
-  }
-
-  _successWitness(prepared, result, postState, durability) {
-    return {
-      witness_v: 1,
-      authorization_domain_hash: prepared.authorizationHash,
-      operation_id: prepared.request.operation_id,
-      fingerprint_v: 1,
-      fingerprint_sha256: prepared.fingerprint.sha256,
-      operation: prepared.request.operation,
-      response_type: RESPONSE_TYPE[prepared.request.operation],
-      status: 'ok',
-      disk_state: 'changed',
-      result,
-      post_state: postState,
-      durability_evidence: durability,
-    };
-  }
-
-  async _postMutationFailure(prepared, preflight, error, durability) {
-    const code = error?.code === 'EIO' || error?.code === 'EACCES' || error?.code === 'EPERM'
-      ? 'FILE_FSYNC_FAILED'
-      : 'FILE_MUTATION_FAILED';
-    const postState = await this._observePostMutation(prepared, preflight);
-    return {
-      witness: {
-        witness_v: 1,
-        authorization_domain_hash: prepared.authorizationHash,
-        operation_id: prepared.request.operation_id,
-        fingerprint_v: 1,
-        fingerprint_sha256: prepared.fingerprint.sha256,
-        operation: prepared.request.operation,
-        response_type: RESPONSE_TYPE[prepared.request.operation],
-        status: 'error',
-        disk_state: 'unknown',
-        code,
-        message: safeMessage(error, 'Mutation durability failed'),
-        retryable: true,
-        post_state: postState,
-        durability_evidence: {
-          ...durability,
-          error_code: String(error?.code || 'EIO').slice(0, 64),
-          error_message: safeMessage(error, 'Mutation durability failed').slice(0, 512),
-        },
-      },
-    };
-  }
-
-  async _observePostMutation(prepared, preflight) {
-    switch (prepared.request.operation) {
-      case 'rename': {
-        try {
-          await this.io.lstat(preflight.source.lexical);
-          throw codedError(
-            'FILE_MUTATION_STATE_UNCERTAIN',
-            'Rename source still exists after reported mutation',
-            { diskState: 'unknown' }
-          );
-        } catch (error) {
-          if (!isMissing(error)) throw error;
-        }
-        const destinationStat = await this.io.lstat(preflight.destination.lexical);
-        const destination = destinationStat.isDirectory()
-          ? {
-            exists: true,
-            kind: 'directory',
-            post_identity: observedIdentity(destinationStat),
-          }
-          : await this._observeFile(preflight.destination.lexical);
-        return {
-          source: { exists: false, kind: 'missing' },
-          destination,
-        };
-      }
-      case 'delete': {
-        try {
-          await this.io.lstat(preflight.target.lexical);
-          throw codedError(
-            'FILE_MUTATION_STATE_UNCERTAIN',
-            'Delete target still exists after reported mutation',
-            { diskState: 'unknown' }
-          );
-        } catch (error) {
-          if (!isMissing(error)) throw error;
-        }
-        return { target: { exists: false, kind: 'missing' } };
-      }
-      case 'create_directory': {
-        const stat = await this.io.lstat(preflight.target.lexical);
-        if (!stat.isDirectory()) {
-          throw codedError(
-            'FILE_MUTATION_STATE_UNCERTAIN',
-            'Created path is not a directory',
-            { diskState: 'unknown' }
-          );
-        }
-        return {
-          target: {
-            exists: true,
-            kind: 'directory',
-            post_identity: observedIdentity(stat),
-          },
-        };
-      }
-      default: {
-        const target = prepared.request.operation === 'write'
-          ? preflight.target.lexical
-          : preflight.target.lexical;
-        const observed = await this._observeFile(target);
-        if (observed.size !== prepared.request.total_bytes
-          || observed.sha256 !== prepared.request.content_sha256) {
-          throw codedError(
-            'FILE_MUTATION_STATE_UNCERTAIN',
-            'Post-mutation file content could not be proven',
-            { diskState: 'unknown' }
-          );
-        }
-        return { target: observed };
-      }
-    }
-  }
-
-  async _syncDirectory(directory) {
-    const handle = await this.io.open(directory, 'r');
-    let syncError = null;
-    try {
-      await handle.sync();
-    } catch (error) {
-      syncError = error;
-    }
-    try {
-      await handle.close();
-    } catch (closeError) {
-      if (syncError) syncError.closeError = closeError;
-      else throw closeError;
-    }
-    if (syncError) throw syncError;
-  }
-
-  _terminalFromOperation(operation, replayed) {
-    if (!operation || operation.state !== 'receipt') {
-      return this._errorTerminal(
-        'FILE_MUTATION_STATE_UNCERTAIN',
-        'Durable terminal receipt is unavailable',
-        false,
-        'unknown'
-      );
-    }
-    return {
-      response_type: operation.response_type,
-      status: operation.status,
-      disk_state: operation.disk_state,
-      ...(operation.status === 'ok'
-        ? clone(operation.result)
-        : {
-          code: operation.code,
-          message: operation.message,
-          retryable: operation.retryable,
-        }),
-      replayed,
-    };
-  }
-
-  _terminalFromUnexpected(error) {
-    return this._errorTerminal(
-      safeErrorCode(error),
-      safeMessage(error, 'File mutation failed'),
-      error?.retryable === true,
-      error?.diskState || 'unchanged'
-    );
-  }
-
-  _errorTerminal(code, message, retryable = false, diskState = 'unchanged') {
-    return {
-      status: 'error',
-      code,
-      message,
-      retryable,
-      disk_state: diskState,
-      replayed: false,
-    };
-  }
-
-  _renderTerminal(request, prepared, terminal, replayed) {
-    const mutationVersion = [2, 3].includes(request?.mutation_v) ? request.mutation_v : 1;
-    return {
-      response_type: terminal?.response_type || RESPONSE_TYPE[request?.operation],
-      request_id: request?.request_id || '',
-      trace_id: request?.trace_id || '',
-      operation_id: request?.operation_id || '',
-      operation_created_at: request?.operation_created_at ?? 0,
-      operation_expires_at: request?.operation_expires_at ?? 0,
-      agent_id: prepared?.authorization?.agent_id || request?.agent_id || '',
-      session_id: mutationVersion === 1
-        ? (prepared?.authorization?.session_id || request?.session_id || '')
-        : undefined,
-      workspace_id: prepared?.authorization?.workspace_id || request?.workspace_id || '',
-      mutation_v: mutationVersion,
-      ...terminal,
-      replayed,
-    };
-  }
-
-  _renderError(request, error) {
-    return this._renderTerminal(request, null, this._terminalFromUnexpected(error), false);
-  }
-}
-
-function sanitizeFileMutationResponse(internal) {
-  if (!internal || typeof internal !== 'object' || Array.isArray(internal)) {
-    throw new TypeError('File mutation response must be an object');
-  }
-  const responseType = internal.response_type;
-  if (!Object.prototype.hasOwnProperty.call(WIRE_SUCCESS_FIELDS, responseType)) {
-    throw new TypeError('Unknown file mutation response type');
-  }
-  if (internal.status !== 'ok' && internal.status !== 'error') {
-    throw new TypeError('File mutation response status is invalid');
-  }
-  const wire = {
-    cc_type: responseType,
-    v: 2,
-    min_v: 2,
-    mutation_v: internal.mutation_v === 2 ? 2 : 1,
-  };
-  for (const field of WIRE_COMMON_FIELDS) {
-    if (internal[field] !== undefined) wire[field] = clone(internal[field]);
-  }
-  if (internal.status === 'error') {
-    wire.code = String(internal.code || 'FILE_MUTATION_FAILED');
-    wire.message = String(internal.message || 'File mutation failed');
-    wire.retryable = internal.retryable === true;
-    return wire;
-  }
-  for (const field of WIRE_SUCCESS_FIELDS[responseType]) {
-    if (internal[field] !== undefined) wire[field] = clone(internal[field]);
-  }
-  return wire;
 }
 
 module.exports = {
