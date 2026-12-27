@@ -2,7 +2,20 @@ const {
   createRuntime,
   knownRuntimeIDs,
   CLAUDE_CODE_RUNTIME_ID,
+  CODEXHOST_RUNTIME_ID,
 } = require('./runtimes');
+const { discoverCodexHost } = require('./runtimes/codexhost');
+const { runtimeAllowed } = require('./platform-profile');
+
+// Probe HTTP alongside binary discovery without giving bearer tokens to
+// the utility worker or the CLI processes that it spawns.
+async function loadRuntimeDiscovery(supervisor, timeoutMs = 15000) {
+  const [descriptors, host] = await Promise.all([
+    supervisor.run('runtime_discovery', { includeCodexHost: false }, { timeoutMs }),
+    runtimeAllowed(CODEXHOST_RUNTIME_ID) ? discoverCodexHost({ timeoutMs }) : null,
+  ]);
+  return host ? [...descriptors, host] : descriptors;
+}
 
 const DEFAULT_STALE_AFTER_MS = 5 * 60 * 1000;
 
@@ -77,6 +90,10 @@ function completeDiscovery(descriptor = {}) {
   if (!Array.isArray(descriptor.binaryCandidates)) return false;
   if (descriptor.id === CLAUDE_CODE_RUNTIME_ID) {
     return !!descriptor.adapterInfo && !!descriptor.envSummary;
+  }
+  if (descriptor.id === CODEXHOST_RUNTIME_ID) {
+    return descriptor.adapterInfo?.adapter === 'codexhost'
+      && (!descriptor.preflight.ok || descriptor.preflight.web_ready === true || descriptor.preflight.external_ready === true);
   }
   if (String(descriptor.id).startsWith('codex')) return !!descriptor.settings;
   return true;
@@ -362,6 +379,7 @@ class RuntimeRegistry {
 }
 
 module.exports = {
+  loadRuntimeDiscovery,
   DEFAULT_STALE_AFTER_MS,
   RuntimeRegistry,
   annotateMeta,

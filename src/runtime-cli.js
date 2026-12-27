@@ -92,6 +92,9 @@ async function inspectRuntimes(options = {}) {
       adapter: meta.adapter || '',
       adapter_status: meta.adapter_status || '',
       adapter_reason: meta.adapter_reason || '',
+      ...(meta.adapter === 'codexhost' && {
+        web_ready: meta.web_ready === true, external_ready: meta.external_ready === true,
+      }),
       base_runtime: meta.base_runtime || '',
       runtime_kind: meta.runtime_kind || '',
       cli_mode: meta.cli_mode || '',
@@ -146,6 +149,10 @@ function formatRuntimesReport(report) {
     lines.push(`    version: ${runtime.version || '-'}`);
     if (runtime.adapter) lines.push(`    adapter: ${runtime.adapter} (${runtime.adapter_status || '-'})`);
     if (runtime.adapter_reason) lines.push(`    adapter_reason: ${runtime.adapter_reason}`);
+    if (runtime.adapter === 'codexhost') {
+      lines.push(`    Web (interactive): ${runtime.web_ready ? 'ready' : 'unavailable'}`);
+      lines.push(`    External HTTP (turn-based): ${runtime.external_ready ? 'ready' : 'unavailable'}`);
+    }
     if (runtime.base_runtime) lines.push(`    base_runtime: ${runtime.base_runtime}`);
     if (runtime.runtime_kind) lines.push(`    kind: ${runtime.runtime_kind}`);
     if (runtime.cli_mode) lines.push(`    cli_mode: ${runtime.cli_mode}`);
@@ -173,7 +180,9 @@ function formatRuntimesReport(report) {
       lines.push('    binary_candidates:');
       for (const candidate of runtime.binary_candidates) lines.push(formatCandidate(candidate));
     }
-    if (runtime.status !== 'ok') {
+    if (runtime.adapter === 'codexhost' && runtime.status !== 'ok') {
+      lines.push('    next_step: start CodexHost and check local endpoint credentials.');
+    } else if (runtime.status !== 'ok') {
       lines.push('    next_step: install the runtime or set the explicit binary env var, then run chatcc runtimes again.');
     }
     lines.push('');

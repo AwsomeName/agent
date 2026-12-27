@@ -1,4 +1,5 @@
 const { ClaudeCodeRuntime, CLAUDE_CODE_RUNTIME_ID } = require('./claude-code');
+const { CodexHostRuntime, CODEXHOST_RUNTIME_ID } = require('./codexhost');
 const {
   CodexRuntime,
   CODEX_RUNTIME_ID,
@@ -24,6 +25,8 @@ function createRuntime(runtimeID = process.env.CHATCC_RUNTIME || CLAUDE_CODE_RUN
     return createDescriptorAcpRuntime(runtimeID, options);
   }
   switch (runtimeID) {
+    case CODEXHOST_RUNTIME_ID:
+      return new CodexHostRuntime(options);
     case CLAUDE_CODE_RUNTIME_ID:
       return new ClaudeCodeRuntime(options);
     case CODEX_RUNTIME_ID:
@@ -63,13 +66,13 @@ function buildRuntimeDescriptors(runtimes = []) {
 }
 
 async function discoverRuntimeDescriptors(options = {}) {
-  const runtimeIDs = knownRuntimeIDs();
-  const standardIDs = runtimeIDs.filter(runtimeID => !ACP_RUNTIME_ID_SET.has(runtimeID));
+  const runtimeIDs = knownRuntimeIDs().filter(id => id !== CODEXHOST_RUNTIME_ID || options.includeCodexHost !== false);
+  const asyncIDs = runtimeIDs.filter(id => id === CODEXHOST_RUNTIME_ID || ACP_RUNTIME_ID_SET.has(id));
+  const standardIDs = runtimeIDs.filter(id => !asyncIDs.includes(id));
   const descriptors = buildRuntimeDescriptors(standardIDs.map(runtimeID => (
     createRuntime(runtimeID, { env: options.env })
   )));
-  const acpDescriptors = await Promise.all(runtimeIDs
-    .filter(runtimeID => ACP_RUNTIME_ID_SET.has(runtimeID))
+  const protocolDescriptors = await Promise.all(asyncIDs
     .map(async (runtimeID) => {
       const runtime = createRuntime(runtimeID, {
         env: options.env,
@@ -95,11 +98,11 @@ async function discoverRuntimeDescriptors(options = {}) {
         metadata: runtime.meta(),
       };
     }));
-  return [...descriptors, ...acpDescriptors];
+  return [...descriptors, ...protocolDescriptors];
 }
 
 function knownRuntimeIDs() {
-  return [CLAUDE_CODE_RUNTIME_ID, ...codexRuntimeIDs(), ...acpRuntimeIDs()].filter(runtimeAllowed);
+  return [CLAUDE_CODE_RUNTIME_ID, ...codexRuntimeIDs(), CODEXHOST_RUNTIME_ID, ...acpRuntimeIDs()].filter(runtimeAllowed);
 }
 
 function isRuntimeSupported(runtimeID) {
@@ -131,6 +134,7 @@ function getRuntimeMetas({ includeUnavailable = false, includeUnselectable = fal
 }
 
 module.exports = {
+  CODEXHOST_RUNTIME_ID,
   CLAUDE_CODE_RUNTIME_ID,
   CODEX_RUNTIME_ID,
   CODEX_CLI_SANDBOX_RUNTIME_ID,
