@@ -1,6 +1,6 @@
 {
   "name": "chatcc-agent",
-  "version": "0.8.61",
+  "version": "0.8.62",
   "description": "CCLink Agent - bridges Claude Code CLI with instant messaging",
   "bin": {
     "chatcc": "src/cli.js"
@@ -12,6 +12,7 @@
     "README.md",
     "LICENSE",
     "SECURITY.md",
+    "CODEXHOST.md",
     "CONTRIBUTING.md"
   ],
   "scripts": {

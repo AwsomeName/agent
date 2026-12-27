@@ -6,7 +6,7 @@ kind: tool
 updated: 2026-12-28
 reviewed: 2026-12-28
 phase: 测试
-dev: 0.8.61
+dev: 0.8.62
 ---
 
 # CCLink Agent
@@ -19,7 +19,7 @@ CCLink Agent 在用户控制的主机上运行，让已授权的客户端访问�
 - 当前重点：验证 Studio 持久终端在真实客户端断线后的续接、降级提示和 Linux arm64 兼容性。
 - 统计范围：主机端工程验证。设备实装、真人验收和客户端版本分别核实。
 - 精选：AG-001 AG-006 AG-011 AG-016 AG-017 AG-021
-- 版本说明：[chatcc-agent 0.8.61](package.json) 对应 [v0.8.61](https://github.com/AwsomeName/agent/tree/v0.8.61)。已在 [npm](https://www.npmjs.com/package/chatcc-agent/v/0.8.61) 发布，gitHead 对应 [5f81726](https://github.com/AwsomeName/agent/commit/5f81726db4fe6a87c5ccba627d29173121cdc224)。
+- 版本说明：[0.8.62](package.json) 正在验证。上一版 0.8.61 对应 [v0.8.61](https://github.com/AwsomeName/agent/tree/v0.8.61)。已在 [npm](https://www.npmjs.com/package/chatcc-agent/v/0.8.61) 发布，gitHead 对应 [5f81726](https://github.com/AwsomeName/agent/commit/5f81726db4fe6a87c5ccba627d29173121cdc224)。
 - 源码：[AwsomeName/agent](https://github.com/AwsomeName/agent) · main · MIT
 
 ## 研发进度
@@ -34,12 +34,12 @@ CCLink Agent 在用户控制的主机上运行，让已授权的客户端访问�
 | AG-006 | 可选 PTY 隔离、降级与交互用例 | 工作 | P1 | 已验证 | 按 AG-016 补用户侧安装与迁移 | [external-node-pty-upgrade.test.js](test/external-node-pty-upgrade.test.js) |
 | AG-007 | 用量采集、持久化与增量读取 | 工作 | P1 | 已验证 | 按 AG-014 检查负载及客户端重连 | [usage-integration.test.js](test/usage-integration.test.js) |
 | AG-008 | 命令行诊断、支持包与内置技能测试 | 工作 | P2 | 已验证 | 升级时复核脱敏及技能覆盖保护 | [support-bundle-cli.test.js](test/support-bundle-cli.test.js) |
-| AG-010 | 整体框架再迭代一轮 | 工作 | P0 | 待核实 | 梳理 Claude CLI 桥接、文件变更执行与状态存储，先补行为测试再拆分职责 | [维护成本评估](PROJECT_ASSESSMENT.md) |
+| AG-010 | Claude CLI 与文件变更职责拆分 | 工作 | P0 | 已验证 | 保持流式控制、长任务提醒、原子发布与异常恢复测试 | [流式基线](test/claude-bridge-stream.test.js) |
 | AG-011 | 消除测试结束后的写入重试 | 问题 | P0 | 已验证 | 继续监控隔离回归的退出码和结束后日志 | [测试收尾](test/session-store.test.js) |
-| AG-012 | 消除回放路径依赖并核查时序波动 | 问题 | P0 | 待核实 | 保留长短路径及回放截断用例，跟踪不同主机的时序波动 | [workspace-pty-manager.test.js](test/workspace-pty-manager.test.js) |
+| AG-012 | 回放字节边界与工作进程计时 | 问题 | P0 | 已验证 | 保留长短路径、精确字节和排队超时测试 | [回放验证](test/workspace-pty-manager.test.js) |
 | AG-013 | 最低 Node.js 版本兼容 | 问题 | P1 | 待核实 | 已替换用量与文件状态存储中的 .at()，待在 Node 16.0.0 上实测 | [file-mutation-state-store.js](src/file-mutation-state-store.js) |
-| AG-014 | 用量计量性能与 Studio 联调 | 工作 | P1 | 待核实 | 对比开关、并发与长历史，检查重连、去重、游标及缺失值 | [usage-store.js](src/usage-store.js) |
-| AG-015 | 按 Agent 查询订阅 | 工作 | P1 | 待核实 | 核查各运行时支持的查询来源、授权和不可用提示，区分订阅与模型用量 | [原备忘、现有命令](src/usage-cli.js) |
+| AG-014 | 用量账本并发、重放与游标 | 工作 | P1 | 已验证 | 另验 Studio 实机重连与长历史内存 | [负载验证](test/usage-store-performance.test.js) |
+| AG-015 | 按 Agent 查询本地订阅提示 | 工作 | P1 | 已验证 | 核对客户端未知、超时和不支持提示 | [查询验证](test/subscription-probe.test.js) |
 | AG-016 | 远程项目 Terminal 分发与启用 | 工作 | P1 | 待验收 | 已提供随包模块、外部回退与 Studio 持久终端。待实测 Linux arm64 和客户端重连 | [方案与验收](PTY_TERMINAL_PLAN.md) |
 | AG-017 | 跨平台安装、诊断、配对与升级 | 工作 | P1 | 待核实 | 在 macOS、Linux、WSL 2 和原生 Windows 有限模式实测，覆盖无 PTY 和 Linux 编译 | [平台限制](README.md) |
 | AG-018 | 移动端配对和会话验收 | 工作 | P1 | 待核实 | 记录客户端及运行时版本，实测新增设备、对话、长任务提醒与停止、重启恢复和解除配对 | [设备验收计划](PROJECT_ASSESSMENT.md) |
@@ -48,7 +48,7 @@ CCLink Agent 在用户控制的主机上运行，让已授权的客户端访问�
 | AG-021 | 核对发布历史与实际部署 | 工作 | P1 | 待核实 | 按主机核对安装、升级与实际运行版本，区分客户端覆盖范围 | [版本说明](README.md) |
 | AG-022 | Android 与 iOS 手机支持（期望） | 工作 | P2 | 待核实 | 按平台核对既有 App 能力和远程项目缺口，分别留存真机结果 | [原备忘、会话兼容](test/remote-workspace-session.test.js) |
 | AG-023 | 开放第三方接入协议（期望） | 工作 | P2 | 待核实 | 评估协议范围、鉴权、能力发现、版本兼容与最小客户端示例 | [原备忘、协议实现](src/remote-protocol.js) |
-| AG-024 | 对照研究 CodexHost | 工作 | P2 | 进行中 | 已采纳其 node-pty 预编译分发与 macOS 助手权限修复方案。框架、用量与多端接入待比较 | [终端研究](PTY_TERMINAL_PLAN.md) |
+| AG-024 | CodexHost 可选 HTTP 适配器 | 工作 | P2 | 待验收 | 模拟服务通过，待核对真实服务与客户端操作 | [接入说明](CODEXHOST.md) |
 
 ## 功能清单
 
@@ -70,6 +70,7 @@ CCLink Agent 在用户控制的主机上运行，让已授权的客户端访问�
 | --- | --- | --- |
 | 2026-12-21 | 0.8.51 隔离回归出现退出异常，完整记录保留在历史报告中。 | [回归记录](P0_REGRESSION.md) |
 | 2026-12-27 | 0.8.61 随包提供四种 Unix 预编译文件。Studio 可发现能力、打开独立终端、按游标重连并续租。 | [终端契约与验证](PTY_TERMINAL_PLAN.md) |
+| 2026-12-28 | 0.8.62 整合 Claude 与文件模块拆分、回放和用量验证、订阅查询与可选 CodexHost。 | [工程说明](README.md) |
 
 ### 发布
 
@@ -80,7 +81,7 @@ CCLink Agent 在用户控制的主机上运行，让已授权的客户端访问�
 
 ## 技术架构
 
-- 主机运行 Node.js 与 CommonJS。依赖和命令入口见 [package.json](package.json)，锁定版本见 [npm-shrinkwrap.json](npm-shrinkwrap.json)。[CI](https://github.com/AwsomeName/agent/blob/v0.8.61/.github/workflows/ci.yml) 在 Ubuntu 配置 Node.js 16、20、22。
+- 主机运行 Node.js 与 CommonJS。依赖和命令入口见 [package.json](package.json)，锁定版本见 [npm-shrinkwrap.json](npm-shrinkwrap.json)。[CI](https://github.com/AwsomeName/agent/blob/main/.github/workflows/ci.yml) 在 Ubuntu 配置 Node.js 16、20、22。
 
 - **启动与接入**。[CLI](src/cli.js) 分发用量和[守护进程命令](src/daemon.js)。[主进程](src/index.js) 组合 IM、加密传输、运行时、文件和终端服务。[消息目录](src/agent-message-catalog.js) 与[路由](src/agent-message-router.js) 对接移动端
 - **Studio 远程项目**。[远程服务](src/cclink-studio-remote.js) 通过 `/cclink-studio/v1` 提供能力、协议检查、文件、终端命令、运行时会话和用量接口。[持久终端](PTY_TERMINAL_PLAN.md) 使用 `terminal:pty` 和 `/terminal/pty/*`，独立终端的 `session_id = terminal_id`。通过 `terminal_capability` 和 `pty_api` 发现端点，按客户端隔离，通过 SSE 实时输出并支持 `after_seq` 重放。[文件测试](test/cclink-studio-remote.test.js) 覆盖路径与权限，[终端测试](test/cclink-studio-remote-pty.test.js) 覆盖交互、重连、隔离及回收
@@ -88,6 +89,8 @@ CCLink Agent 在用户控制的主机上运行，让已授权的客户端访问�
 - **文件访问**。[文件服务](src/file-service.js) 负责目录和检索，[Markdown 服务](src/markdown-file-service.js) 处理保存冲突。[执行器](src/file-mutation-executor.js) 和[状态存储](src/file-mutation-state-store.js) 分离变更执行与恢复
 - **Terminal**。[命令桥接](src/terminal-bridge.js) 与[工作区 PTY](src/workspace-pty-manager.js) 分开。[探测](src/terminal-capabilities.js) 优先使用[随包 1.2.0-beta.15](src/bundled-node-pty.js)，加载、macOS 助手检查或真实启动失败后，对同一 npm 前缀下的[独立 1.1.0](src/external-node-pty.js) 重做全部检查。Studio 远程复用工作区 PTY 管理器，保留单次命令接口
 - **用量**。[采集器](src/usage-collector.js) 接收 Claude CLI、SDK 及 Codex 可观测用量，[账本](src/usage-store.js) 以 JSONL 追加修订，按所有者和游标同步。IM 走 `usage_sync_request` 与 `usage_health_request`，HTTP 的 `/usage/sync` 和 `/usage/health` 需 `usage:read`
+- **订阅**。`chatcc usage subscriptions [--runtime ID] [--json]`、`GET /cclink-studio/v1/usage/subscriptions`（`usage:read`）和 IM `usage_subscriptions_request` / `usage_subscriptions_response` 返回 v1 订阅提示。Claude 与 Codex 只查本地缓存，未知计划为 null，ACP 和 CodexHost 不支持。独立于用量账本。[来源与限制](SECURITY.md)
+- **CodexHost**。[可选适配器](src/runtimes/codexhost.js) 只连回环地址。Web 4400 通过 `CHATCC_CODEXHOST_WEB_URL`、`CHATCC_CODEXHOST_WEB_TOKEN` 配置增量回复、提问和单次审批。External 4398 通过 `CHATCC_CODEXHOST_EXTERNAL_URL`、`CHATCC_CODEXHOST_EXTERNAL_TOKEN` 配置整轮回复和提问，无流式与审批。两端可恢复和停止。IM 只传本轮文本与受限交互，文件和终端仍由 Agent 提供。[桥接验证](test/codexhost-bridge.test.js)
 
 ## 质量与风险
 
@@ -114,6 +117,11 @@ CCLink Agent 在用户控制的主机上运行，让已授权的客户端访问�
 | 2026-12-27 | AG-001 | 通过 | 5f81726 在 macOS arm64 上复跑全部 115 个套件、1,931 条用例，退出 0。 | [隔离脚本](scripts/test-isolated.js) |
 | 2026-12-28 | AG-002 | 通过 | 干净安装直接验证独立 PTY，另测会话绑定。Ubuntu Node 16/20/22 安装、测试、打包通过。 | [标签 CI](https://github.com/AwsomeName/agent/actions/runs/52133790173) |
 | 2026-12-28 | AG-021 | 通过 | Node 24 发布通过，已核对 npm 版本、包完整性和源码提交。用户设备实装待核实。 | [发布记录](https://github.com/AwsomeName/agent/actions/runs/52133790243) |
+| 2026-12-28 | AG-010 | 通过 | Claude 流、诊断、进程与监控，文件发布、结果与见证共拆出七个模块，覆盖异常收尾。 | [文件变更](test/file-mutation-executor.test.js) |
+| 2026-12-28 | AG-012 | 通过 | 长短路径恰好容纳与少一字节截断，入队和执行期限分离。 | [工作进程](test/utility-worker-supervisor.test.js) |
+| 2026-12-28 | AG-014 | 通过 | 768 次修订，验证并发顺序、重连去重、隔离、空值和汇总不叠加。 | [负载用例](test/usage-store-performance.test.js) |
+| 2026-12-28 | AG-015 | 通过 | CLI、IM、HTTP 权限、超时、脱敏和订阅与用量分离。 | [集成验证](test/usage-integration.test.js) |
+| 2026-12-28 | AG-024 | 通过 | 两种通道的本地模拟测试通过，未提交真实任务。 | [Studio 控制](test/codexhost-studio.test.js) |
 
 ## 未来规划
 
@@ -124,7 +132,7 @@ CCLink Agent 在用户控制的主机上运行，让已授权的客户端访问�
 - **AG-011 · 历史退出异常**。[会话存储测试](test/session-store.test.js) 与[持久化测试](test/session-store-durability.test.js) 已在清理阶段收尾，保留生产写入重试。
 - **AG-012 · 夹具和计时**。历史测试在长路径、探测及大目录分页场景出现波动。继续跟踪不同主机与临时目录下的回放和超时情况。
 - **AG-013 · 兼容性**。CI 的 Node 16 主版本不能代替 16.0.0 实测。
-- **AG-014 · 性能待测**。同步加锁、落盘、首次历史回放和常驻修订可能影响响应，目前无自动清理。对照测试记录事件循环延迟、消息耗时中位数及 P95、内存和首次同步耗时。确认影响后再比较 Worker 与异步单写队列，复核顺序、崩溃恢复、去重和隔离。
+- **AG-014 · 账本性能**。逐次追加保留 fsync。三组配对测试取中位数，单写 P95 从 50.192 降到 20.776 ms，并发 P95 从 89.240 降到 39.277 ms，冷重开首次同步从 96.527 降到 52.479 ms。独立复测分别为 22.692、41.048、32.209 ms。文件系统负载影响耗时，长历史内存和客户端实测待补。
 - **AG-016、AG-017 · 环境依赖**。macOS 和 glibc ≥ 2.28 的 Linux 各带 x64、arm64 预编译文件。用 `CHATCC_DISABLE_BUNDLED_PTY=1 chatcc doctor pty` 验证独立安装。musl、旧 glibc 或定制系统可按[说明](README.md)自行编译外部模块。原生 Windows 按[有限模式](src/platform-profile.js)验收。
 
 ### 待排期 · 先优化整体框架

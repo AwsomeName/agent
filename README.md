@@ -279,7 +279,7 @@ CCLink App  <-->  Tencent IM  <-->  CCLink Agent  <-->  selected concrete runtim
 
 The agent runs on your server, receives messages from the CCLink app via Tencent
 IM, and forwards them to the selected local runtime. Claude Code is the default
-production runtime. Codex and built-in ACP V1 Beta runtimes are advertised only
+production runtime. Codex, CodexHost and built-in ACP V1 Beta runtimes are advertised only
 when their local preflight succeeds; the Agent can discover Codex Desktop's
 bundled CLI even when `codex` is not in the shell `PATH`.
 
@@ -309,7 +309,34 @@ If `codex_cli_sandbox` fails with a Linux sandbox or `bwrap` error but
 only for that trusted host/project. Do not treat Direct mode as a security
 sandbox.
 
-## Remote model usage (development branch)
+### Optional local CodexHost
+
+Start CodexHost separately. Run `chatcc runtimes --json` and select `codexhost`
+for a session, or set `CHATCC_RUNTIME=codexhost` as the default. The thin HTTP
+adapter uses loopback only and adds no Host dependency.
+
+| Channel | Overrides | Available behavior |
+| --- | --- | --- |
+| Web, port 4400 | `CHATCC_CODEXHOST_WEB_URL`, `CHATCC_CODEXHOST_WEB_TOKEN` | Incremental replies, questions, one-time approvals, resume and interrupt |
+| External HTTP, port 4398 | `CHATCC_CODEXHOST_EXTERNAL_URL`, `CHATCC_CODEXHOST_EXTERNAL_TOKEN` | Turn-based replies, questions, resume and cancel. Streaming and approvals are disabled |
+
+Only current-turn text and selected controls are sent to IM. Files and terminals
+stay with the Agent. See [discovery, permissions and Studio controls](CODEXHOST.md).
+
+## Per-Agent subscription query
+
+Run `chatcc usage subscriptions --json` or add `--runtime codex` for one runtime.
+Studio uses `GET /cclink-studio/v1/usage/subscriptions?runtime=codex` with
+`usage:read`. Paired IM uses `usage_subscriptions_request` and
+`usage_subscriptions_response` with the same optional `runtime` filter.
+
+Version 1 returns `kind: "subscription"` and a `subscriptions` array. Claude Code
+and Codex use [local metadata](SECURITY.md#local-subscription-metadata) with a
+one-second deadline. Cached plans can be stale. Unknown plans are null.
+CodexHost and ACP report `unsupported`. This query works independently of
+usage collection and makes no quota or entitlement checks.
+
+## Remote model usage
 
 Agent collects observable Claude CLI/SDK model usage and Codex turn summaries for
 Studio's model-usage settings. Coverage is explicitly partial: hidden retries,
@@ -330,6 +357,21 @@ Studio integration uses `usage_sync_request` / `usage_health_request` over paire
 or `/cclink-studio/v1/usage/sync` and `/usage/health` with `usage:read` scope over HTTP.
 See [usage examples and sync tests](test/usage-integration.test.js).
 Agent tests alone are not proof of end-to-end Studio/GLM acceptance.
+
+### 0.8.62 engineering checks
+
+AG-014 keeps a journal fsync per append and skips replay of the writer's own
+committed entry. In the [768-revision test](test/usage-store-performance.test.js)
+the median of three paired local runs showed single-writer P95 falling from
+50.192 to 20.776 ms, concurrent P95 from 89.240 to 39.277 ms and first sync
+after reopen from 96.527 to 52.479 ms. A separate review run measured 22.692,
+41.048 and 32.209 ms respectively. Filesystem load affects these timings.
+
+AG-012 tests exact-fit and one-byte-short PTY replay on short and long paths.
+Worker tests coordinate readiness and advance deadlines deterministically.
+AG-010 separates Claude stream handling, diagnostics, process cleanup and quiet
+turn monitoring from the bridge, and atomic publication, verification and
+response formatting from file mutation orchestration. Quiet turns keep running.
 
 ## License
 

@@ -15,7 +15,8 @@ It reads the Web address and private credentials from `~/.codexhost/web/`
 (`web-service-ready.json`, `auth.json` or `access-token.json`). External HTTP
 uses `~/.codexhost/cli-credentials.json` or an explicit client token with
 `~/.codexhost/external-client-endpoint.json`. Keep private files owner-only.
-A named External HTTP client needs dispatch access to submit work.
+A stored Web token requires the matching ready address. To switch to a different
+listener, configure the URL and its own token together. A named External HTTP client needs dispatch access to submit work.
 
 The Agent subscribes before sending a Web turn. Only the matching turn's
 new text and pending controls are projected from local snapshots. Large or
@@ -23,6 +24,13 @@ secret interactions may require a response in CodexHost. A lost submission
 receipt is never retried automatically. External delegation requests the
 Codex harness with the `:workspace` permission profile. File and terminal
 requests continue to use the Agent's own handlers.
+
+Studio and restricted IM sessions check the reported thread workspace before
+resuming. A missing or different directory fails closed. Host policy governs
+tool execution. A redacted or incomplete approval must be handled in the Host.
+The External API cancels by thread. The Agent checks the current turn before
+cancel and verifies the receipt. Avoid concurrent writers on the same thread
+because the Host does not offer an atomic turn-specific cancel on that channel.
 
 ## Studio controls
 

@@ -21,6 +21,11 @@ describe('Agent npm release package', () => {
       'CONTRIBUTING.md',
       'src/cli.js',
       'src/subscription-probe.js',
+      'CODEXHOST.md',
+      'src/runtimes/codexhost.js',
+      'src/codexhost-http.js',
+      'src/codexhost-bridge.js',
+      'src/redact-credentials.js',
       'src/index.js',
       'src/install.js',
       'src/external-node-pty.js',
@@ -50,6 +55,7 @@ describe('Agent npm release package', () => {
     const shrinkwrap = JSON.parse(fs.readFileSync(path.join(AGENT_DIR, 'npm-shrinkwrap.json'), 'utf8'));
 
     expect(shrinkwrap).toEqual(lock);
+    expect(Object.keys(shrinkwrap.packages).some(name => name.includes('node_modules/@codexhost/'))).toBe(false);
     expect(shrinkwrap.version).toBe(packageJSON.version);
     expect(shrinkwrap.packages[''].version).toBe(packageJSON.version);
     expect(packageJSON.dependencies['node-pty']).toBeUndefined();
