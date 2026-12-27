@@ -1315,7 +1315,7 @@ class ClaudeBridge {
 
     const controlRequestID = normalized.controlRequestID;
     if (!controlRequestID) {
-      console.error('[Bridge] Unsupported control request missing request_id:', JSON.stringify(normalized).slice(0, 300));
+      console.error('[Bridge] Unsupported control request missing request_id:');
       return;
     }
 
@@ -1952,7 +1952,7 @@ class ClaudeBridge {
           const resultText = String(event.result || '');
           void finish({
             success: true,
-            summary: (summary || resultText.slice(0, 200) || '上下文已压缩').slice(0, 500),
+            summary: (summary || redactDiagnosticText(resultText).slice(0, 200) || '上下文已压缩').slice(0, 500),
           });
         } else if (event.type === 'error') {
           void finish({
@@ -2486,14 +2486,14 @@ class ClaudeBridge {
           }
         })
         .catch((e) => {
-          console.error('[Bridge] Failed to handle Claude event:', e.message, e.stack);
+          console.error('[Bridge] Failed to handle Claude event:', redactDiagnosticText(e.message));
           logUploader.collect('ERROR', '[ChatTrace] claude_event_handle_failed', {
             tag: 'ChatTrace',
             request_id: requestId,
             trace_id: traceId,
             session_id: sessionID,
             msg_id: msgID,
-            error: e.message,
+            error: redactDiagnosticText(e.message),
             critical: true,
             flushSoon: true,
           });
@@ -2507,7 +2507,7 @@ class ClaudeBridge {
     proc.on('error', (err) => {
       activeEntry.processError = err;
       const asynchronousSpawnFailure = !proc.pid;
-      console.error(`[Bridge] Claude ${asynchronousSpawnFailure ? 'spawn' : 'process'} error:`, err.message, err.stack);
+      console.error(`[Bridge] Claude ${asynchronousSpawnFailure ? 'spawn' : 'process'} error:`, redactDiagnosticText(err.message));
       logUploader.collect('ERROR', asynchronousSpawnFailure
         ? '[ChatTrace] claude_async_spawn_error'
         : '[ChatTrace] claude_process_error', {
@@ -2517,7 +2517,7 @@ class ClaudeBridge {
         session_id: sessionID,
         msg_id: msgID,
         pid: proc.pid || '',
-        error: err.message,
+        error: redactDiagnosticText(err.message),
         critical: true,
         flushSoon: true,
       });
@@ -2539,8 +2539,7 @@ class ClaudeBridge {
     });
 
     proc.stderr.on('data', (data) => {
-      const text = data.toString().trim();
-      if (text) console.error('[Bridge] Claude stderr:', text);
+      if (data.length) console.error('[Bridge] Claude stderr bytes:', Buffer.byteLength(data));
     });
 
     const monitor = startClaudeTurnMonitor({
@@ -2828,7 +2827,7 @@ class ClaudeBridge {
         break;
 
       default:
-        console.warn(`[Bridge] Unknown Claude event type: ${originalEvent?.type}`, JSON.stringify(originalEvent).slice(0, 200));
+        console.warn('[Bridge] Unknown Claude event type');
     }
   }
 
@@ -3169,7 +3168,7 @@ class ClaudeBridge {
       try { entry.proc.stdin.end(); } catch {}
     }
 
-    console.log('[Bridge] Completed:', resultText.slice(0, 60));
+    console.log('[Bridge] Completed bytes:', Buffer.byteLength(resultText));
     if (onSessionTitle && resultText) {
       const firstLine = resultText.split('\n').find(l => l.trim()) || '';
       const title = firstLine.slice(0, 80).trim();
@@ -3182,7 +3181,7 @@ class ClaudeBridge {
     await streamBuffer.end();
     const entry = this._activeProcesses.get(msgID);
     const diagnostics = diagnosticFields(entry);
-    const payload = { exit_code: 1, error: normalized.error || 'Unknown error', ...diagnostics };
+    const payload = { exit_code: 1, error: redactDiagnosticText(normalized.error || 'Unknown error'), ...diagnostics };
     if (sendStreamEnd) {
       await sendStreamEnd(payload).catch(() => {});
     } else {
@@ -3200,10 +3199,10 @@ class ClaudeBridge {
       session_id: sessionID,
       msg_id: msgID,
       error: payload.error,
-      error_raw: normalized.rawError || payload.error,
+      error_raw: redactDiagnosticText(normalized.rawError || payload.error),
       ...diagnostics,
     });
-    console.error('[Bridge] Claude error:', normalized.rawError || payload.error);
+    console.error('[Bridge] Claude error:', redactDiagnosticText(normalized.rawError || payload.error));
   }
 
   async _sendMissingFinalAgentText(replyTo, msgID, sessionID, requestId, finalSegmentID, finalText) {
@@ -3520,7 +3519,7 @@ class ClaudeBridge {
     if (resultText && !hasStreamedText) {
       if (resultIsError) {
         const error = normalizeClaudeError(resultText);
-        console.warn('[Bridge] Claude result contains API error:', resultText.slice(0, 200));
+        console.warn('[Bridge] Claude result contains API error:', redactDiagnosticText(resultText).slice(0, 200));
         if (sendStreamEnd) {
           sendStreamEnd({ exit_code: 1, error }).catch(() => {});
         }
@@ -3556,7 +3555,7 @@ class ClaudeBridge {
         try { entry.proc.stdin.end(); } catch {}
       }
     }
-    console.log('[Bridge] Completed:', resultText.slice(0, 60));
+    console.log('[Bridge] Completed bytes:', Buffer.byteLength(resultText));
     if (onSessionTitle && resultText && !resultIsError) {
       const firstLine = resultText.split('\n').find(l => l.trim()) || '';
       const title = firstLine.slice(0, 80).trim();
@@ -3579,7 +3578,7 @@ class ClaudeBridge {
     streamBuffer.flush();
     streamBuffer.end();
     const rawError = event.error || event.message || 'Unknown error';
-    const payload = { exit_code: 1, error: normalizeClaudeError(rawError) };
+    const payload = { exit_code: 1, error: redactDiagnosticText(normalizeClaudeError(rawError)) };
     if (sendStreamEnd) {
       sendStreamEnd(payload).catch(() => {});
     } else {
@@ -3597,9 +3596,9 @@ class ClaudeBridge {
       session_id: sessionID,
       msg_id: msgID,
       error: payload.error,
-      error_raw: rawError,
+      error_raw: redactDiagnosticText(rawError),
     });
-    console.error('[Bridge] Claude error:', rawError);
+    console.error('[Bridge] Claude error:', redactDiagnosticText(rawError));
   }
 }
 

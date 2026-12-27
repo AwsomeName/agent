@@ -1,3 +1,4 @@
+const { redactCredentials } = require('./redact-credentials');
 const crypto = require('crypto');
 const logUploader = require('./log-uploader');
 const { controlAccepted, controlRejected } = require('./control-result');
@@ -5,21 +6,23 @@ const { controlAccepted, controlRejected } = require('./control-result');
 function parseClaudeEventLine(line, { requestId, traceId, sessionID, msgID } = {}) {
   try {
     return JSON.parse(line);
-  } catch (e) {
+  } catch {
+    // JSON.parse errors may quote arbitrary input. Retain only a known event type.
+    const type = /^\s*\{\s*"type"\s*:\s*"(result|system|assistant|user|error|control_request|stream_event)"/.exec(line)?.[1];
     const raw = String(line || '').trim();
     const rawBytes = Buffer.byteLength(raw, 'utf8');
     const rawHash = crypto.createHash('sha256').update(raw).digest('hex').slice(0, 16);
-    console.error('[Bridge] Failed to parse Claude event JSON:', e.message, `bytes=${rawBytes}`, `hash=${rawHash}`);
+    console.error('[Bridge] Failed to parse Claude event JSON:', 'Malformed JSON', `bytes=${rawBytes}`, `hash=${rawHash}`);
     logUploader.collect('ERROR', '[ChatTrace] claude_event_parse_failed', {
       tag: 'ChatTrace',
       request_id: requestId || '',
       trace_id: traceId || '',
       session_id: sessionID || '',
       msg_id: msgID || '',
-      error: e.message,
+      error: 'Malformed JSON',
       raw_bytes: rawBytes,
       raw_hash: rawHash,
-      raw_prefix: raw.slice(0, 500),
+      raw_prefix: type ? JSON.stringify({ type }) : '',
       critical: true,
       flushSoon: true,
     });
@@ -37,7 +40,7 @@ function writeToStdin(proc, msg) {
     proc.stdin.write(serializeEvent(msg));
     return true;
   } catch (e) {
-    console.error('[Bridge] stdin write failed:', e.message, e.stack);
+    console.error('[Bridge] stdin write failed:', redactCredentials(e.message));
     return false;
   }
 }
@@ -97,10 +100,10 @@ function sendControlResponseCommitted(proc, requestId, response) {
       if (proc.stdin.write.length >= 2) {
         proc.stdin.write(line, (error) => {
           if (error) {
-            console.error('[Bridge] control_response write failed:', error.message, error.stack);
+            console.error('[Bridge] control_response write failed:', redactCredentials(error.message));
             finish(controlRejected(
               'CONTROL_RESPONSE_WRITE_FAILED',
-              error.message,
+              redactCredentials(error.message),
               true
             ));
             return;
@@ -112,10 +115,10 @@ function sendControlResponseCommitted(proc, requestId, response) {
         finish(controlAccepted());
       }
     } catch (error) {
-      console.error('[Bridge] control_response write failed:', error.message, error.stack);
+      console.error('[Bridge] control_response write failed:', redactCredentials(error.message));
       finish(controlRejected(
         'CONTROL_RESPONSE_WRITE_FAILED',
-        error.message,
+        redactCredentials(error.message),
         true
       ));
     }

@@ -1324,3 +1324,19 @@ describe('FileMutationExecutor', () => {
     }));
   });
 });
+
+test('failed exclusive open never removes an unowned staging path', async () => {
+  const { executeMarkdownSave, mutateWrite } = require('../src/file-mutation-atomic');
+  const io = {
+    open: jest.fn().mockRejectedValue(Object.assign(new Error('occupied'), { code: 'EEXIST' })),
+    unlink: jest.fn(), readFile: async () => Buffer.from(''),
+  };
+  const target = { lexical: '/example', canonical: '/example' };
+  const prepared = { revalidate: async () => target, authorization: {} };
+  await expect(executeMarkdownSave(prepared, { io })).resolves.toMatchObject({ status: 'error' });
+  const currentHash = require('crypto').createHash('sha256').update('').digest('hex');
+  await expect(mutateWrite(prepared, { target, currentHash }, { io, recheck: async () => ({}) }))
+    .rejects.toMatchObject({ code: 'EEXIST' });
+  expect(io.open).toHaveBeenCalledTimes(2);
+  expect(io.unlink).not.toHaveBeenCalled();
+});

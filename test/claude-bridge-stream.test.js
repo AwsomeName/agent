@@ -19,7 +19,7 @@ describe('Claude CLI stream contracts', () => {
     jest.restoreAllMocks();
   });
 
-  test('a malformed line records the trimmed UTF-8 byte count, digest and bounded prefix', () => {
+  test('a malformed line records the trimmed UTF-8 byte count, digest without raw input', () => {
     const bridge = new ClaudeBridge({});
     const log = jest.spyOn(console, 'error').mockImplementation(() => {});
     const raw = '界'.repeat(501);
@@ -31,7 +31,7 @@ describe('Claude CLI stream contracts', () => {
       expect.any(String), 'bytes=1503', `hash=${hash}`);
     expect(collect).toHaveBeenCalledWith('ERROR', '[ChatTrace] claude_event_parse_failed', {
       tag: 'ChatTrace', request_id: 'req', trace_id: 'trace', session_id: 'session', msg_id: 'msg',
-      error: log.mock.calls[0][1], raw_bytes: 1503, raw_hash: hash, raw_prefix: raw.slice(0, 500),
+      error: log.mock.calls[0][1], raw_bytes: 1503, raw_hash: hash, raw_prefix: '',
       critical: true, flushSoon: true,
     });
     expect(bridge._parseClaudeEventLine('{"type":"result","result":"ok"}'))
@@ -64,7 +64,7 @@ describe('Claude CLI stream contracts', () => {
         ok: false, delivered: false, retryable: true,
         code: 'CONTROL_RESPONSE_WRITE_FAILED', message: 'broken pipe',
       });
-    expect(log).toHaveBeenCalledWith('[Bridge] control_response write failed:', error.message, error.stack);
+    expect(log).toHaveBeenCalledWith('[Bridge] control_response write failed:', error.message);
     expect(jest.getTimerCount()).toBe(0);
   });
 
@@ -106,4 +106,21 @@ describe('Claude CLI stream contracts', () => {
     expect(sendCustomMessage.mock.calls.filter(([, type]) => type === 'stream_end'))
       .toEqual([['owner', 'stream_end', expect.objectContaining({ exit_code: 0, final_text: 'done' }), expect.anything()]]);
   });
+});
+
+test('malformed input, credentials in routes and diagnostic fields stay private', () => {
+  const { diagnosticFields, claudeRouteDiagnostics } = require('../src/claude-diagnostics');
+  const log = jest.spyOn(console, 'error').mockImplementation(() => {});
+  const collect = jest.spyOn(logUploader, 'collect').mockImplementation(() => {});
+  try {
+    const secret = 'private-marker';
+    new ClaudeBridge({})._parseClaudeEventLine('{"type":"result","result":"' + secret);
+    const route = claudeRouteDiagnostics({ env: { ANTHROPIC_BASE_URL: 'https://user:private-marker@example.test/?key=private-marker' } });
+    const fields = diagnosticFields({ lastTask: { description: 'Authorization: Bearer private-marker' },
+      lastAuthStatus: { output: 'eyJabc.private-marker.signature' },
+      lastToolUseSummary: { summary: 'x-api-key: private-marker' } });
+    expect(JSON.stringify([log.mock.calls, collect.mock.calls, fields, route])).not.toContain(secret);
+  } finally {
+    jest.restoreAllMocks();
+  }
 });

@@ -1,3 +1,4 @@
+const { redactCredentials } = require('./redact-credentials');
 const { execFile } = require('child_process');
 const path = require('path');
 const { resolveClaudeCommand: resolveClaudeRuntimeCommand } = require('./runtimes/claude-code');
@@ -116,7 +117,7 @@ function createClaudeProcessLifecycle(activeEntry) {
       close_reason: channel === 'stdin' && event !== 'created'
         ? activeEntry.stdinCloseReason || 'unexpected'
         : '',
-      error: error?.message || '',
+      error: redactCredentials(error?.message),
       critical: true,
       flushSoon: true,
     });
@@ -187,7 +188,7 @@ function createClaudeProcessLifecycle(activeEntry) {
     transportGraceTimer = setTimeout(() => {
       transportGraceTimer = null;
       if (turnEnding()) return;
-      const detail = error?.message ? `: ${error.message}` : '';
+      const detail = error?.message ? `: ${redactCredentials(error.message)}` : '';
       const failure = {
         exit_code: 1,
         code: 'CLAUDE_RUNTIME_TRANSPORT_CLOSED',

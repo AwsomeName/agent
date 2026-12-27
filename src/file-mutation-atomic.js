@@ -52,11 +52,12 @@ async function executeMarkdownSave(prepared, { io, faultInjector }) {
     }
 
     const parent = path.dirname(initial.lexical);
-    temporary = path.join(
+    const candidate = path.join(
       parent,
       `.chatcc-markdown-${process.pid}-${crypto.randomUUID()}.tmp`
     );
-    handle = await io.open(temporary, 'wx', 0o600);
+    handle = await io.open(candidate, 'wx', 0o600);
+    temporary = candidate;
     await handle.writeFile(prepared.content);
     await handle.chmod(initial.stat.mode & 0o777);
     await handle.sync();
@@ -97,7 +98,7 @@ async function executeMarkdownSave(prepared, { io, faultInjector }) {
   } catch (error) {
     await closeHandle(handle, error);
     if (temporary) await io.unlink(temporary).catch(() => {});
-    if (error?.code === 'FILE_CONTENT_CONFLICT') return conflict();
+    if (!renamed && error?.code === 'FILE_CONTENT_CONFLICT') return conflict();
     return {
       status: 'error',
       code: renamed
@@ -146,8 +147,10 @@ async function mutateWrite(prepared, preflight, { io, recheck }) {
   );
   let handle = null;
   let renamed = false;
+  let owned = false;
   try {
     handle = await io.open(temporary, 'wx', 0o600);
+    owned = true;
     await handle.writeFile(preflight.content);
     await handle.chmod(preflight.target.stat.mode & 0o777);
     await handle.sync();
@@ -177,7 +180,7 @@ async function mutateWrite(prepared, preflight, { io, recheck }) {
     await syncDirectory(io, parent);
   } catch (error) {
     await closeHandle(handle, error);
-    if (!renamed) {
+    if (owned && !renamed) {
       try {
         await io.unlink(temporary);
       } catch (cleanupError) {

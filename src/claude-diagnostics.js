@@ -1,3 +1,4 @@
+const { redactCredentials: redactDiagnosticText } = require('./redact-credentials');
 const os = require('os');
 const path = require('path');
 const { CLAUDE_CODE_PROTOCOL_PROFILES, MISSING_FINAL_AFTER_TOOL_TEXT } = require('./claude-adapter');
@@ -11,12 +12,10 @@ function summarizeEnvValue(key, value) {
   if (value == null || value === '') return '';
   if (isSecretEnvKey(key)) return '<set>';
 
-  if (/PROXY/i.test(key)) {
+  if (/PROXY|BASE_URL|API_BASE/i.test(key)) {
     try {
       const url = new URL(value);
-      url.username = '';
-      url.password = '';
-      return url.toString();
+      return /^https?:$/.test(url.protocol) ? url.origin : '<set>';
     } catch {
       return '<set>';
     }
@@ -26,7 +25,7 @@ function summarizeEnvValue(key, value) {
     return String(value).split(path.delimiter).slice(0, 8).join(path.delimiter);
   }
 
-  const text = String(value);
+  const text = redactDiagnosticText(value);
   return text.length > 240 ? text.slice(0, 240) + '...[truncated]' : text;
 }
 
@@ -112,13 +111,6 @@ function formatClaudeRouteDiagnostics(route = {}) {
   ].join(' ');
 }
 
-function redactDiagnosticText(value) {
-  return String(value || '')
-    .replace(/(token|secret|password|passwd|apikey|api_key|authorization)["']?\s*[:=]\s*"?[^\s"',}]+/gi, '$1=***')
-    .replace(/\b(sk|pk|ak)-[A-Za-z0-9_-]{12,}\b/g, '$1-***')
-    .replace(/https?:\/\/[^\s"'<>]*[?&](?:token|signature|sign|sig|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token)=[^\s"'<>]+/gi, '[redacted_signed_url]');
-}
-
 function summarizeToolInput(toolName, input = {}) {
   const tool = String(toolName || '');
   const obj = input && typeof input === 'object' ? input : {};
@@ -164,6 +156,7 @@ function summarizeClaudeEvent(event) {
 }
 
 function diagnosticFields(entry = {}) {
+  entry ||= {};
   const last = entry.lastClaudeEvent || {};
   const lastApiRetry = entry.lastApiRetrySummary || {};
   const tool = entry.lastTool || {};
@@ -175,7 +168,7 @@ function diagnosticFields(entry = {}) {
   const toolUseSummary = entry.lastToolUseSummary || {};
   const sdkEventDetail = entry.lastSdkEventDetail || {};
   const route = entry.routeDiagnostics || {};
-  return {
+  const fields = {
     provider_route: route.provider_route || '',
     glm_proxy_enabled: route.glm_proxy_enabled || '',
     anthropic_base_url: route.anthropic_base_url || '',
@@ -225,6 +218,10 @@ function diagnosticFields(entry = {}) {
     last_control_behavior: control.behavior || '',
     last_control_age_ms: control.at ? Date.now() - control.at : '',
   };
+  for (const key of Object.keys(fields)) {
+    if (typeof fields[key] === 'string') fields[key] = redactDiagnosticText(fields[key]);
+  }
+  return fields;
 }
 
 function runtimeMetadataForStreamEnd(entry = {}) {
@@ -253,6 +250,7 @@ function enrichStreamEndPayload(payload = {}, entry = {}) {
     final_state: finalStateForStreamEnd(payload, entry),
     ...runtimeMetadataForStreamEnd(entry),
     ...payload,
+    ...(payload.error && { error: redactDiagnosticText(payload.error) }),
   };
 }
 
