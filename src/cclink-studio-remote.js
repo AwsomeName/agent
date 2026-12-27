@@ -11,7 +11,8 @@ const { TerminalBridge } = require('./terminal-bridge');
 const { probeNodePtySupport } = require('./terminal-capabilities');
 const { buildTerminalCapability } = require('./terminal-capability-summary');
 const { RuntimeBridge } = require('./runtime-bridge');
-const { RuntimeRegistry } = require('./runtime-registry');
+const { CODEXHOST_RUNTIME_ID } = require('./runtimes/codexhost');
+const { RuntimeRegistry, loadRuntimeDiscovery } = require('./runtime-registry');
 const { UtilityWorkerSupervisor } = require('./utility-worker-supervisor');
 const { collectServerMeta, ServerWorkspaceCache } = require('./server-info');
 const { BLOCKED_ROOTS } = require('./security');
@@ -227,6 +228,7 @@ class CCLinkStudioRemoteRuntime {
   constructor(options = {}) {
     this.options = options;
     this.usageStore = options.usageStore || require('./usage-store').getUsageStore();
+    this.codexHostTurns = new Map();
     this.workspaceRoot = path.resolve(
       options.workspaceRoot
       || process.env.CCLINK_STUDIO_REMOTE_WORKSPACE_ROOT
@@ -272,11 +274,7 @@ class CCLinkStudioRemoteRuntime {
       this.ownsUtilityWorkerSupervisor = true;
     }
     try {
-      return await supervisor.run(
-        'runtime_discovery',
-        {},
-        { timeoutMs: this.runtimeDiscoveryTimeoutMs }
-      );
+      return await loadRuntimeDiscovery(supervisor, this.runtimeDiscoveryTimeoutMs);
     } finally {
       if (this.ownsUtilityWorkerSupervisor && this.utilityWorkerSupervisor === supervisor) {
         supervisor.close();
@@ -924,6 +922,7 @@ class CCLinkStudioRemoteRuntime {
       this.ptyTransport.close();
       this._shutdownPromise = Promise.all([
         this.workspacePtyManager?.shutdown(), this._ptyProbePromise,
+        ...[...this.codexHostTurns.values()].map(bridge => bridge.killAll()),
       ]).then(() => {});
     }
     return this._shutdownPromise;
@@ -985,6 +984,32 @@ class CCLinkStudioRemoteRuntime {
     });
   }
 
+  _turnKey(principal, session, request) {
+    return JSON.stringify([principal.issuer, principal.subject, principal.clientId,
+      principal.sessionId, principal.workspaceRoots, session, request]);
+  }
+
+  async controlRuntimeSession(principal, body, traceID) {
+    requireScope(principal, 'runtime:run');
+    const key = this._turnKey(principal, body.session_id, body.target_request_id);
+    const bridge = this.codexHostTurns.get(key);
+    if (!bridge) throw new RemoteProtocolError(REMOTE_ERROR_CODES.BAD_REQUEST, 'No matching active turn', {}, 404);
+    const context = {
+      sessionID: body.session_id, targetRequestID: body.target_request_id,
+      runtimeID: CODEXHOST_RUNTIME_ID, from: principal.clientId || 'cclink-studio-client',
+      controlID: body.tool_use_id, requestID: body.request_id, traceID,
+    };
+    let result;
+    switch (body.control) {
+      case 'cancel': result = await bridge.cancelGeneration(context); break;
+      case 'approve':
+      case 'deny': result = await bridge.resolveToolApproval(context, body.control === 'approve'); break;
+      case 'answer': result = await bridge.resolveQuestionAnswer(context, body.answers); break;
+      default: throw new RemoteProtocolError(REMOTE_ERROR_CODES.BAD_REQUEST, 'Unknown runtime control', {}, 400);
+    }
+    return okEnvelope(traceID, result);
+  }
+
   async runRuntimeSession(principal, body = {}, traceID, onEvent) {
     requireScope(principal, 'runtime:run');
     const runtimeID = body.runtime || process.env.CHATCC_RUNTIME || 'claude_code';
@@ -1027,6 +1052,13 @@ class CCLinkStudioRemoteRuntime {
       queueTimeout: Number(body.queue_timeout_ms || 30000),
     });
     const sessionID = body.session_id || `remote-runtime:${crypto.randomUUID()}`;
+    const key = this._turnKey(principal, sessionID, body.request_id || traceID);
+    if (runtimeID === CODEXHOST_RUNTIME_ID) {
+      if (this.codexHostTurns.has(key)) {
+        throw new RemoteProtocolError(REMOTE_ERROR_CODES.BAD_REQUEST, 'Turn already active', {}, 409);
+      }
+      this.codexHostTurns.set(key, bridge);
+    }
     let runtimeSessionId = body.runtime_session_id || '';
     try {
       await bridge.handleUserText(principal.clientId || 'cclink-studio-client', body.prompt || body.content || '', sessionID, {
@@ -1044,6 +1076,7 @@ class CCLinkStudioRemoteRuntime {
         onClaudeSessionId: (id) => { runtimeSessionId = id; },
       });
     } finally {
+      if (runtimeID === CODEXHOST_RUNTIME_ID) this.codexHostTurns.delete(key);
       await bridge.killAll?.();
     }
     return okEnvelope(traceID, {
@@ -1086,6 +1119,7 @@ class CCLinkStudioRemoteRuntime {
       case 'files.search': return this.searchFiles(principal, body, traceID);
       case 'terminal.command': return this.runTerminalCommand(principal, body, traceID);
       case 'runtime.session': return this.runRuntimeSession(principal, body, traceID);
+      case 'runtime.control': return this.controlRuntimeSession(principal, body, traceID);
       default:
         throw new RemoteProtocolError(REMOTE_ERROR_CODES.BAD_REQUEST, `Unknown CCLink Studio Remote action: ${action}`, { action }, 404);
     }
@@ -1229,6 +1263,7 @@ function routeToAction(method, pathname) {
     'GET /cclink-studio/v1/runtime/probe': 'runtime_probe',
     'POST /cclink-studio/v1/runtime/probe': 'runtime_probe',
     'POST /cclink-studio/v1/runtime/session': 'runtime.session',
+    'POST /cclink-studio/v1/runtime/control': 'runtime.control',
     'POST /cclink-studio/v1/usage/sync': 'usage.sync',
     'GET /cclink-studio/v1/usage/health': 'usage.health',
     'POST /cclink-studio/v1/files/tree': 'files.tree',

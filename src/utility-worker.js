@@ -10,7 +10,7 @@ const handlers = {
   npm_check_update: runNpmUpdateCheck,
   npm_upgrade: runNpmUpgrade,
   skill_inventory: payload => collectSkillInventory(payload),
-  runtime_discovery: () => discoverRuntimeDescriptors(),
+  runtime_discovery: payload => discoverRuntimeDescriptors({ includeCodexHost: payload.includeCodexHost }),
   skill_probe: payload => probeSkill({
     skillID: payload.skillID,
     trigger: payload.trigger,

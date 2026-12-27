@@ -205,7 +205,7 @@ class RuntimeBridge {
   }
 
   async handleUserText(from, content, sessionID, options = {}) {
-    const acquired = this._acquireSessionBridge(options.runtime, sessionID);
+    const acquired = this._acquireSessionBridge(options.runtime || options.runtimeID, sessionID);
     try {
       return await acquired.bridge.handleUserText(
         from,
@@ -219,7 +219,7 @@ class RuntimeBridge {
   }
 
   async handleCompact(from, sessionID, options = {}) {
-    const acquired = this._acquireSessionBridge(options.runtime, sessionID);
+    const acquired = this._acquireSessionBridge(options.runtime || options.runtimeID, sessionID);
     try {
       return await acquired.bridge.handleCompact(
         from,
@@ -380,6 +380,9 @@ class RuntimeBridge {
 
   _toRuntimeOptions(options = {}) {
     const mapped = { ...options };
+    if (mapped.runtimeSessionId === undefined && mapped.runtimeSessionID !== undefined) {
+      mapped.runtimeSessionId = mapped.runtimeSessionID;
+    }
     if (mapped.runtimeSessionId !== undefined && mapped.claudeSessionId === undefined) {
       mapped.claudeSessionId = mapped.runtimeSessionId;
     }

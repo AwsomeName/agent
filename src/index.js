@@ -48,7 +48,7 @@ const logUploader = require('./log-uploader');
 const trace = require('./trace');
 const requestLifecycle = require('./request-lifecycle');
 const { EventLoopMonitor } = require('./event-loop-monitor');
-const { RuntimeRegistry } = require('./runtime-registry');
+const { RuntimeRegistry, loadRuntimeDiscovery } = require('./runtime-registry');
 const { platformModeLabel } = require('./platform-profile');
 const { AgentMaintenanceService } = require('./agent-maintenance-service');
 const { UtilityWorkerSupervisor } = require('./utility-worker-supervisor');
@@ -510,7 +510,7 @@ async function main() {
   const defaultRuntimeID = process.env.CHATCC_RUNTIME || CLAUDE_CODE_RUNTIME_ID;
   runtimeRegistry = new RuntimeRegistry({
     defaultRuntimeID,
-    loadDiscovery: () => utilityWorkerSupervisor.run('runtime_discovery', {}, { timeoutMs: 15000 }),
+    loadDiscovery: () => loadRuntimeDiscovery(utilityWorkerSupervisor),
   });
   const routerRuntime = {
     id: defaultRuntimeID,
