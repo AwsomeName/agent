@@ -524,3 +524,9 @@ describe('IM payload budget', () => {
     expect(sanitized[`${field}_truncated`]).toBe(true);
   });
 });
+
+test('a subscription list cannot be silently dropped from a success response', () => {
+  const list = { cc_type: 'usage_subscriptions_response', subscriptions: [{ plan: 'plus' }] };
+  expect(() => sanitizeOutgoingCustomMessage(list, 45)).toThrow('Subscription response exceeds');
+  expect(sanitizeOutgoingCustomMessage(list)).toEqual(list);
+});

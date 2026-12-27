@@ -18,6 +18,7 @@ const ROUTES = [
   ['session_sync_request', 'session-handler', 'session_sync_response', 'P1'],
   ['usage_sync_request', 'agent-message-router', 'usage_sync_response', 'P1'],
   ['usage_health_request', 'agent-message-router', 'usage_health_response', 'P1'],
+  ['usage_subscriptions_request', 'agent-message-router', 'usage_subscriptions_response', 'P1'],
   ['session_delete', 'session-handler', 'none', 'P1'],
   ['clear_request', 'agent-message-router', 'clear_response', 'P1'],
   ['compact_request', 'agent-message-router', 'compact_response/stream_*', 'P1'],

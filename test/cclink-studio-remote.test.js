@@ -2,8 +2,11 @@ const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const http = require('http');
+const { probeSubscriptions } = require('../src/subscription-probe');
 const {
   CCLinkStudioRemoteRuntime,
+  createCCLinkStudioRemoteServer,
   __testing: { routeToAction },
 } = require('../src/cclink-studio-remote');
 const { validateRemoteSessionToken } = require('../src/remote-auth');
@@ -47,6 +50,55 @@ describe('CCLink Studio Remote protocol facade', () => {
 
   afterEach(() => {
     fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  test('GET subscriptions checks usage scope before reads and exposes only Agent plan metadata', async () => {
+    const route = '/cclink-studio/v1/usage/subscriptions';
+    expect(routeToAction('GET', route)).toBe('usage.subscriptions');
+    expect(routeToAction('POST', route)).toBe('');
+    const capabilities = runtime.capabilityProbe(principal, 'cap');
+    expect(capabilities.capabilities.usage_subscriptions).toBe(true);
+    expect(capabilities.scopes_required.usage_subscriptions).toBe('usage:read');
+    const read = jest.fn(async file => {
+      if (file.endsWith('auth.json')) return { plan: 'plus', tokens: { refresh_token: 'private-refresh' } };
+      return new Promise(() => {});
+    });
+    runtime.subscriptionProbe = jest.fn(id => probeSubscriptions(id, { env: { HOME: root }, read, timeoutMs: 20 }));
+    const { server } = createCCLinkStudioRemoteServer({ runtime, allowMockToken: true });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    const get = (scope, query = '') => new Promise((resolve, reject) => {
+      http.get({
+        hostname: '127.0.0.1', port: server.address().port, path: route + query,
+        headers: { authorization: 'Bearer ' + mockToken(root, scope), 'x-trace-id': 'trace-plan' },
+      }, res => {
+        let raw = '';
+        res.on('data', chunk => { raw += chunk; });
+        res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(raw) }));
+      }).on('error', reject);
+    });
+    try {
+      expect(await get('server:meta')).toMatchObject({ status: 403, body: { error: { code: 'REMOTE_SCOPE_DENIED' } } });
+      expect(runtime.subscriptionProbe).not.toHaveBeenCalled();
+      const result = await get('usage:read', '?runtime=codex&home=/private&timeoutMs=9999');
+      expect(runtime.subscriptionProbe).toHaveBeenCalledWith('codex');
+      expect(result).toMatchObject({
+        status: 200, body: { ok: true, version: 1, kind: 'subscription', trace_id: 'trace-plan',
+          subscriptions: [{ runtime: 'codex', plan: 'plus', queryable: true }] },
+      });
+      expect(JSON.stringify(result)).not.toMatch(/private|tokens|records|model_usage/);
+      const all = await get('usage:read');
+      expect(all.body.subscriptions).toEqual(expect.arrayContaining([
+        expect.objectContaining({ runtime: 'claude_code', status: 'timeout', plan: null }),
+        expect.objectContaining({ runtime: 'codex', status: 'available', plan: 'plus' }),
+        expect.objectContaining({ runtime: 'opencode', status: 'unsupported', queryable: false }),
+      ]));
+      runtime.subscriptionProbe.mockRejectedValueOnce(new Error('private-key'));
+      const failed = await get('usage:read');
+      expect(failed).toMatchObject({ status: 500, body: { ok: false, error: { code: 'REMOTE_INTERNAL' } } });
+      expect(JSON.stringify(failed)).not.toContain('private-key');
+    } finally {
+      await new Promise(resolve => server.close(resolve));
+    }
   });
 
   test('validates mock private-serv tokens only when explicitly enabled', () => {

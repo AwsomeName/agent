@@ -20,6 +20,7 @@ const REMOTE_CAPABILITIES = Object.freeze({
   TERMINAL_PTY: 'terminal_pty',
   RUNTIME_PROBE: 'runtime_probe',
   RUNTIME_SESSION_STREAM: 'runtime_session_stream',
+  USAGE_SUBSCRIPTIONS: 'usage_subscriptions',
   VERBOSE_PROTOCOL_LOG: 'verbose_protocol_log',
   PROTOCOL_COMPAT_CHECK: 'protocol_compat_check',
 });

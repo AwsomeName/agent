@@ -4,6 +4,7 @@ const path = require('path');
 const http = require('http');
 const { spawnSync } = require('child_process');
 const { UsageStore } = require('../src/usage-store');
+const { probeSubscriptions } = require('../src/subscription-probe');
 const { UsageRun } = require('../src/usage-collector');
 const { ClaudeBridge } = require('../src/claude-bridge');
 const { ClaudeSdkBridge } = require('../src/claude-sdk-bridge');
@@ -77,6 +78,35 @@ describe('usage through production bridges and sync routes', () => {
     expect(page.records[0].tokens).toMatchObject({ input: 6, output: null });
   });
 
+  test('installed CLI exposes subscriptions independently of collection, with optional runtime filtering', () => {
+    fs.mkdirSync(path.join(dir, '.codex'));
+    fs.writeFileSync(path.join(dir, '.codex/auth.json'), JSON.stringify({
+      plan_type: 'plus', email: 'private@example.test', tokens: { access_token: 'private-token' },
+    }));
+    const cli = (...args) => spawnSync(process.execPath, [
+      path.join(__dirname, '../src/cli.js'), 'usage', 'subscriptions', ...args,
+    ], {
+      env: { HOME: dir, CHATCC_USAGE_DIR: store.dir, CHATCC_USAGE_ENABLED: '0', ANTHROPIC_API_KEY: 'private-key' },
+      encoding: 'utf8',
+    });
+    const all = cli('--json');
+    expect(all.status).toBe(0);
+    expect(all.stdout + all.stderr).not.toMatch(/private|records|tokens|model_usage/);
+    expect(JSON.parse(all.stdout)).toMatchObject({
+      version: 1, kind: 'subscription', subscriptions: expect.arrayContaining([
+        expect.objectContaining({ runtime: 'claude_code', auth_mode: 'api_key', plan: null }),
+        expect.objectContaining({ runtime: 'codex', plan: 'plus' }),
+        expect.objectContaining({ runtime: 'gemini_cli', status: 'unsupported' }),
+      ]),
+    });
+    expect(JSON.parse(cli('--runtime', 'codex').stdout).subscriptions)
+      .toEqual([expect.objectContaining({ runtime: 'codex', plan: 'plus' })]);
+    const invalid = cli('--runtime', '--json');
+    expect(invalid.status).toBe(1);
+    expect(invalid.stderr.trim()).toBe('USAGE_SUBSCRIPTIONS_ARGUMENTS_INVALID');
+    expect(fs.existsSync(store.dir)).toBe(false);
+  });
+
   test('SDK query enables final stream usage and never mistakes assistant output for final', async () => {
     const sdkQuery = jest.fn(({ options }) => (async function* () {
       expect(options.includePartialMessages).toBe(true);
@@ -118,6 +148,41 @@ describe('usage through production bridges and sync routes', () => {
     expect(im.sendCustomMessage.mock.calls.at(-1)[2].code).toBe('USAGE_CURSOR_INVALID');
     await router.handle('a', { cc_type: 'usage_health_request' });
     expect(im.sendCustomMessage.mock.calls.at(-1)[1]).toBe('usage_health_response');
+  });
+
+  test('IM subscriptions preserve correlation, isolate Agent settings and keep failures off the ledger', async () => {
+    const im = { sendCustomMessage: jest.fn(async () => {}) };
+    const subscriptionProbe = jest.fn(runtime => probeSubscriptions(runtime, { env: { HOME: dir } }));
+    const router = createAgentMessageRouter({ imClient: im, usageStore: store, subscriptionProbe });
+    const request = {
+      cc_type: 'usage_subscriptions_request', request_id: 'plan', trace_id: 'trace-plan',
+      runtime: 'claude_code', env: { ANTHROPIC_API_KEY: 'private-key' }, timeoutMs: 1,
+    };
+    fs.writeFileSync(path.join(dir, '.claude.json'), JSON.stringify({
+      oauthAccount: { subscriptionType: 'pro', email: 'private@example.test', cookie: 'private-cookie' },
+    }));
+    await router.handle('a', request);
+    expect(subscriptionProbe).toHaveBeenCalledWith('claude_code');
+    const correlation = { request_id: 'plan', trace_id: 'trace-plan' };
+    expect(im.sendCustomMessage).toHaveBeenCalledWith('a', 'usage_subscriptions_response', expect.objectContaining({
+      ...correlation, version: 1, kind: 'subscription',
+      subscriptions: [expect.objectContaining({ runtime: 'claude_code', plan: 'pro', auth_mode: 'oauth' })],
+    }));
+    subscriptionProbe.mockRejectedValueOnce(new Error('private-key'));
+    await router.handle('a', request);
+    expect(im.sendCustomMessage.mock.calls.at(-1)[2]).toMatchObject({
+      ...correlation, ok: false, code: 'USAGE_SUBSCRIPTIONS_FAILED',
+    });
+    im.sendCustomMessage.mockImplementationOnce(() => {
+      throw new Error('private-delivery');
+    });
+    await router.handle('a', request);
+    expect(im.sendCustomMessage.mock.calls.at(-1)[2]).toMatchObject({
+      ...correlation, ok: false, code: 'USAGE_SUBSCRIPTIONS_DELIVERY_FAILED',
+    });
+    expect(JSON.stringify(im.sendCustomMessage.mock.calls)).not.toMatch(/private|model_usage|records|tokens/);
+    expect(store.failures).toBe(0);
+    expect(fs.existsSync(store.dir)).toBe(false);
   });
 
   test('HTTP sync requires usage scope and exact authorized project; independent consumers see stable IDs', async () => {
