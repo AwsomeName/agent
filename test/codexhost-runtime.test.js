@@ -123,3 +123,15 @@ test('runtime CLI shows independent channel readiness without credentials', asyn
   expect(formatted).toContain('External HTTP (turn-based): ready');
   expect(formatted).not.toContain('private-');
 });
+
+test('closing after hello unblocks an idle iterator and releases the connection', async () => {
+  const { openEvents } = require('../src/codexhost-http');
+  const closed = new Promise(resolve => server.once('connection', socket => socket.once('close', resolve)));
+  const controller = new AbortController();
+  const stream = await openEvents({ url, token: 'private-web' }, controller.signal);
+  const next = stream.events.next().then(result => result.done, () => true);
+  controller.abort();
+  stream.close();
+  expect(await next).toBe(true);
+  await closed;
+});

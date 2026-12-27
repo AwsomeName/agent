@@ -26,6 +26,14 @@ function request(endpoint, route, body, signal) {
         reject(new Error('CodexHost rejected request'));
         return;
       }
+      // Node 16 can detach the request's AbortSignal after headers arrive.
+      // Keep the response (including a silent NDJSON iterator) cancellable.
+      if (signal) {
+        const stopReading = () => res.destroy();
+        res.once('close', () => signal.removeEventListener('abort', stopReading));
+        if (signal.aborted) stopReading();
+        else signal.addEventListener('abort', stopReading, { once: true });
+      }
       resolve(res);
     });
     // Bound a stalled HTTP exchange, never the duration of a running turn.
