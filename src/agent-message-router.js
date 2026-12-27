@@ -128,16 +128,23 @@ function createAgentMessageRouter(options = {}) {
 
   register(['usage_subscriptions_request'], async (from, data) => {
     const correlation = { request_id: data.request_id || '', trace_id: trace.getTraceId() || data.trace_id || '' };
-    const send = payload => imClient.sendCustomMessage(from, 'usage_subscriptions_response', { ...payload, ...correlation });
+    const send = async payload => imClient.sendCustomMessage(from, 'usage_subscriptions_response', { ...payload, ...correlation });
     let payload;
     try {
       payload = await subscriptionProbe(data.runtime);
     } catch {
       payload = { version: 1, ok: false, code: 'USAGE_SUBSCRIPTIONS_FAILED' };
     }
-    await send(payload).catch(() => send({
-      version: 1, ok: false, code: 'USAGE_SUBSCRIPTIONS_DELIVERY_FAILED',
-    }).catch(() => {}));
+    try {
+      await send(payload);
+    } catch {
+      try {
+        await send({ version: 1, ok: false, code: 'USAGE_SUBSCRIPTIONS_DELIVERY_FAILED' });
+      } catch {
+        // Transport errors can include private data. Report only a fixed code.
+        console.warn('[Usage] USAGE_SUBSCRIPTIONS_DELIVERY_FAILED');
+      }
+    }
     return true;
   });
 

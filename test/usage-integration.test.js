@@ -173,7 +173,9 @@ describe('usage through production bridges and sync routes', () => {
     expect(im.sendCustomMessage.mock.calls.at(-1)[2]).toMatchObject({
       ...correlation, ok: false, code: 'USAGE_SUBSCRIPTIONS_FAILED',
     });
-    im.sendCustomMessage.mockRejectedValueOnce(new Error('private-delivery'));
+    im.sendCustomMessage.mockImplementationOnce(() => {
+      throw new Error('private-delivery');
+    });
     await router.handle('a', request);
     expect(im.sendCustomMessage.mock.calls.at(-1)[2]).toMatchObject({
       ...correlation, ok: false, code: 'USAGE_SUBSCRIPTIONS_DELIVERY_FAILED',

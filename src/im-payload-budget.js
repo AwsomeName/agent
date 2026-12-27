@@ -558,6 +558,12 @@ function fitCoreTextPayload(envelope, key, maxBytes) {
 }
 
 function sanitizeOutgoingCustomMessage(envelope, maxBytes = MAX_CUSTOM_DATA_BYTES) {
+  // The router can send a correlated error if the complete list cannot fit.
+  if (envelope.cc_type === 'usage_subscriptions_response' && jsonBytes(envelope) > maxBytes) {
+    const error = new Error('Subscription response exceeds the transport budget');
+    error.code = 'USAGE_SUBSCRIPTIONS_TOO_LARGE';
+    throw error;
+  }
   // A usage page and its cursor are one transaction. Never shrink/drop records
   // while returning a success-shaped page that could advance the client cursor.
   if (envelope.cc_type === 'usage_sync_response' && jsonBytes(envelope) > maxBytes) {
