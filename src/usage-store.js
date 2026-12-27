@@ -143,7 +143,6 @@ class UsageStore {
         if (!value) return JSON.parse(oldJSON);
         const { source_id, record_id, revision, sequence, updated_at, ...fields } = value;
         const { source_id: s, record_id: r, revision: v, sequence: q, updated_at: u, ...oldFields } = old || {};
-        if (old && stable({ ...fields, schema_version: 1 }) === stable(oldFields)) return JSON.parse(oldJSON);
         const next = { ...fields, schema_version: 1, source_id: this.identity.source_id, record_id: recordID, updated_at: new Date().toISOString(),
           revision: (old?.revision || 0) + 1, sequence: this.entries.length + 1 };
         // Snapshot exactly the JSON representation before hashing. Neither the
@@ -156,6 +155,12 @@ class UsageStore {
             || payload.record.sequence !== next.sequence || payload.record.revision !== next.revision) {
           throw usageError('USAGE_RECORD_INVALID');
         }
+        // Compare the persisted representation (undefined, dates and NaN can
+        // change during JSON encoding), including on retries after a reopen.
+        if (old) {
+          const { source_id, record_id, revision, sequence, updated_at, ...stored } = payload.record;
+          if (stable(stored) === stable(oldFields)) return JSON.parse(oldJSON);
+        }
         const entry = { ...payload, checksum: hash(stable(payload)) };
         const line = `${JSON.stringify(entry)}\n`;
         const bytes = Buffer.byteLength(line);
@@ -166,7 +171,7 @@ class UsageStore {
         if (this._journalSize() !== this.offset + bytes) throw usageError('USAGE_JOURNAL_CORRUPT');
         this._applyEntry(entry);
         this.offset += bytes;
-        return next;
+        return JSON.parse(JSON.stringify(payload.record));
       });
     } catch (e) { this.fault(e.code || 'USAGE_WRITE_FAILED'); return null; }
   }

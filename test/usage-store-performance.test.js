@@ -77,6 +77,15 @@ describe('usage history under load and reconnect', () => {
     expect(open().sync({ version: 1 }).records).toEqual(page.records);
   });
 
+  test('deduplicates JSON-normalized values across reopen and returns the persisted record', () => {
+    const build = () => ({ missing: undefined, tokens: { output: NaN }, timestamp: new Date(0) });
+    const first = open().upsert('normalized', build);
+    expect(first).toMatchObject({ revision: 1, tokens: { output: null }, timestamp: new Date(0).toISOString() });
+    expect(first).not.toHaveProperty('missing');
+    expect(open().upsert('normalized', build)).toStrictEqual(first);
+    expect(open().sync({ version: 1 }).records).toStrictEqual([first]);
+  });
+
   test('failed journal flush cannot publish a revision to the live index', () => {
     const store = open();
     expect(store.health().status).toBe('ok');
