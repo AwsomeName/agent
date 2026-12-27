@@ -3,8 +3,8 @@ schema: studio-home/v2
 project: cclink-agent
 repo: AwsomeName/agent
 kind: tool
-updated: 2026-12-27
-reviewed: 2026-12-27
+updated: 2026-12-28
+reviewed: 2026-12-28
 phase: 测试
 dev: 0.8.61
 ---
@@ -19,7 +19,7 @@ CCLink Agent 在用户控制的主机上运行，让已授权的客户端访问�
 - 当前重点：验证 Studio 持久终端在真实客户端断线后的续接、降级提示和 Linux arm64 兼容性。
 - 统计范围：主机端工程验证。设备实装、真人验收和客户端版本分别核实。
 - 精选：AG-001 AG-006 AG-011 AG-016 AG-017 AG-021
-- 版本说明：[chatcc-agent 0.8.61](package.json) 对应 [v0.8.61](https://github.com/AwsomeName/agent/tree/v0.8.61)。npm 发布结果以[版本记录](https://www.npmjs.com/package/chatcc-agent/v/0.8.61)为准。
+- 版本说明：[chatcc-agent 0.8.61](package.json) 对应 [v0.8.61](https://github.com/AwsomeName/agent/tree/v0.8.61)。已在 [npm](https://www.npmjs.com/package/chatcc-agent/v/0.8.61) 发布，gitHead 对应 [5f81726](https://github.com/AwsomeName/agent/commit/5f81726db4fe6a87c5ccba627d29173121cdc224)。
 - 源码：[AwsomeName/agent](https://github.com/AwsomeName/agent) · main · MIT
 
 ## 研发进度
@@ -76,6 +76,7 @@ CCLink Agent 在用户控制的主机上运行，让已授权的客户端访问�
 | 日期 | 渠道 | 版本 | 事件 | 依据 |
 | --- | --- | --- | --- | --- |
 | 2026-12-24 | npm | 0.8.60 | 已上线 | [npm 版本](https://www.npmjs.com/package/chatcc-agent/v/0.8.60) |
+| 2026-12-28 | npm | 0.8.61 | 已上线 | [发布工作流](https://github.com/AwsomeName/agent/actions/runs/52133790243) |
 
 ## 技术架构
 
@@ -107,6 +108,12 @@ CCLink Agent 在用户控制的主机上运行，让已授权的客户端访问�
 | 2026-12-27 | AG-011 | 通过 | 会话存储测试收尾后整轮退出 0。 | [验证依据](test/session-store-durability.test.js) |
 | 2026-12-27 | AG-016 | 通过 | 服务端 HTTP 与 SSE，真实交互、重放、隔离和关闭。客户端待验。 | [验证依据](test/cclink-studio-remote-pty.test.js) |
 | 2026-12-27 | AG-016 | 通过 | 随包模块此前已验证 macOS arm64 Node 18/20/22/24 和 Linux x64 Node 16/18/20。Linux arm64 待实测，glibc 2.28 为符号下限。 | [平台验证](PTY_TERMINAL_PLAN.md) |
+| 2026-12-27 | AG-002 | 未通过 | 首次 Ubuntu 打包测试错误依赖 Claude CLI，创建会话失败导致 SESSION_NOT_FOUND。发布在测试阶段停止。 | [首次运行](https://github.com/AwsomeName/agent/actions/runs/52132589891) |
+| 2026-12-27 | AG-007 | 未通过 | 定向复测中，用量测试启动的运行时探测在 Jest 结束后超时，退出 1。 | [用量测试](test/usage-integration.test.js) |
+| 2026-12-27 | AG-007 | 通过 | 用量测试隔离主机探测后，5 个套件、36 条复测通过，退出 0。 | [用量测试](test/usage-integration.test.js) |
+| 2026-12-27 | AG-001 | 通过 | 5f81726 在 macOS arm64 上复跑全部 115 个套件、1,931 条用例，退出 0。 | [隔离脚本](scripts/test-isolated.js) |
+| 2026-12-28 | AG-002 | 通过 | 干净安装直接验证独立 PTY，另测会话绑定。Ubuntu Node 16/20/22 安装、测试、打包通过。 | [标签 CI](https://github.com/AwsomeName/agent/actions/runs/52133790173) |
+| 2026-12-28 | AG-021 | 通过 | Node 24 发布通过，已核对 npm 版本、包完整性和源码提交。用户设备实装待核实。 | [发布记录](https://github.com/AwsomeName/agent/actions/runs/52133790243) |
 
 ## 未来规划
 
