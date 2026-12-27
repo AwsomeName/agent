@@ -4,6 +4,7 @@ const path = require('path');
 
 const {
   FileMutationExecutor,
+  sanitizeFileMutationResponse,
 } = require('../src/file-mutation-executor');
 const {
   FileMutationStateStore,
@@ -325,6 +326,36 @@ function faultingWriteFS(stage) {
   });
 }
 
+describe('file mutation wire response', () => {
+  const common = {
+    request_id: 'req', trace_id: 'trace', operation_id: 'op', agent_id: 'agent',
+    operation_created_at: 10, operation_expires_at: 20, workspace_id: 'workspace',
+    replayed: true, disk_state: 'changed',
+  };
+  const internal = {
+    ...common, response_type: 'file_write_response', mutation_v: 2,
+    authorization: { actual_sender: 'private' }, post_state: {}, durability_evidence: {},
+    operation: 'write', path: 'note.txt', size: 12, sha256: 'new', previous_sha256: 'old',
+  };
+
+  test('successful writes expose only the versioned envelope and write fields', () => {
+    expect(sanitizeFileMutationResponse({ ...internal, status: 'ok', code: 'unused' })).toStrictEqual({
+      cc_type: 'file_write_response', v: 2, min_v: 2, mutation_v: 2, ...common, status: 'ok',
+      operation: 'write', path: 'note.txt', size: 12, sha256: 'new', previous_sha256: 'old',
+    });
+  });
+
+  test('error responses omit write fields and preserve the existing v3 fallback', () => {
+    expect(sanitizeFileMutationResponse({
+      ...internal, mutation_v: 3, status: 'error', disk_state: 'unknown',
+      code: 'FILE_FSYNC_FAILED', message: 'failed', retryable: true,
+    })).toStrictEqual({
+      cc_type: 'file_write_response', v: 2, min_v: 2, mutation_v: 1, ...common,
+      status: 'error', disk_state: 'unknown', code: 'FILE_FSYNC_FAILED', message: 'failed', retryable: true,
+    });
+  });
+});
+
 describe('FileMutationExecutor', () => {
   jest.setTimeout(120000);
   let root;
@@ -338,6 +369,67 @@ describe('FileMutationExecutor', () => {
   afterEach(async () => {
     if (environment?.stateStore) await environment.stateStore.close().catch(() => {});
     await fs.promises.rm(root, { recursive: true, force: true });
+  });
+
+  test.each([
+    ['EEXIST', true, 'FILE_ALREADY_EXISTS', 'unchanged', false, 'receipt'],
+    ['EIO', true, 'FILE_ATOMIC_WRITE_FAILED', 'unchanged', true, 'intent'],
+    ['EEXIST', false, 'FILE_MUTATION_STATE_UNCERTAIN', 'unknown', false, 'intent'],
+  ])('create publication failure %s with parent_synced=%s preserves cleanup evidence',
+    async (failure, parentSynced, code, diskState, retryable, state) => {
+      const request = createFileRequest(environment, 'race.txt', Buffer.from('ours'));
+      const adapter = ownedCreateAdapter(fs.promises, noReplaceAdapter());
+      const discard = adapter.discardOwned;
+      let fdAtPublication;
+      adapter.publishNoReplace = jest.fn(async (staging, target) => {
+        fdAtPublication = staging.handle.fd;
+        if (failure === 'EEXIST') await fs.promises.writeFile(target, 'theirs');
+        throw Object.assign(new Error('publication failed'), { code: failure });
+      });
+      adapter.discardOwned = jest.fn(async staging => ({
+        ...await discard(staging), parent_synced: parentSynced,
+      }));
+      const executor = createExecutor(environment, { createFileAdapter: adapter });
+      const response = await executor.execute(request, contextFor(environment));
+      expect(response).toMatchObject({
+        status: 'error', code, disk_state: diskState, retryable, replayed: false,
+      });
+      expect(fdAtPublication).toBe(-1);
+      expect(adapter.discardOwned).toHaveBeenCalledTimes(1);
+      expect(adapter.discardOwned.mock.calls[0][0]).toBe(adapter.publishNoReplace.mock.calls[0][0]);
+      expect(await fs.promises.readdir(environment.workspace)).toEqual(failure === 'EEXIST' ? ['race.txt'] : []);
+      if (failure === 'EEXIST') {
+        expect(await fs.promises.readFile(path.join(environment.workspace, 'race.txt'), 'utf8')).toBe('theirs');
+      }
+      expect(environment.stateStore.getOperation(operationKeyFor(environment, request.operation_id)).state).toBe(state);
+    });
+
+  test('published create with failed directory sync records the observed bytes and replays the error', async () => {
+    const io = faultingWriteFS('parent_fsync');
+    const adapter = ownedCreateAdapter(io, noReplaceAdapter(io));
+    const discard = jest.spyOn(adapter, 'discardOwned');
+    const append = jest.spyOn(environment.stateStore, 'appendAppliedWitness');
+    const executor = createExecutor(environment, { fsPromises: io, createFileAdapter: adapter });
+    const content = Buffer.from('published');
+    const request = createFileRequest(environment, 'published.txt', content);
+    const first = await executor.execute(request, contextFor(environment));
+    expect(first).toMatchObject({
+      status: 'error', code: 'FILE_FSYNC_FAILED', message: 'injected parent_fsync failure',
+      disk_state: 'unknown', retryable: true, replayed: false,
+    });
+    expect(append).toHaveBeenCalledWith(operationKeyFor(environment, request.operation_id), expect.objectContaining({
+      operation: 'create_file', response_type: 'file_create_response', disk_state: 'unknown',
+      post_state: { target: {
+        exists: true, kind: 'file', size: content.length, sha256: sha256(content), post_identity: expect.any(String),
+      } },
+      durability_evidence: {
+        file_fsync: 'ok', parent_fsync: 'failed', error_code: 'EIO', error_message: first.message,
+      },
+    }));
+    expect(await executor.execute(request, contextFor(environment))).toEqual({ ...first, replayed: true });
+    expect(append).toHaveBeenCalledTimes(1);
+    expect(discard).not.toHaveBeenCalled();
+    expect(await fs.promises.readFile(path.join(environment.workspace, request.path))).toEqual(content);
   });
 
   test('write verifies expected hash, preserves mode, and replays without touching project files', async () => {
