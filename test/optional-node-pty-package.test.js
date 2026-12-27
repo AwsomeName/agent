@@ -210,19 +210,8 @@ describe('Agent package without an external node-pty installation', () => {
           trace_id: 'optional-pty-capability-trace',
         },
       },
-      {
-        from: 'test-client',
-        data: {
-          cc_type: 'session_create',
-          request_id: 'optional-pty-session',
-          session_id: 'optional-pty-session',
-          workspace_id: workspaceID(canonicalWorkspace),
-          workspace_path: canonicalWorkspace,
-          workspace_restricted: true,
-          project_mode: 'remote_workspace',
-          runtime: 'claude_code',
-        },
-      },
+      // A standalone workspace terminal needs no chat session or installed model CLI.
+      // The session-bound path is covered separately in test-transport-blackbox.
       {
         from: 'test-client',
         data: {
@@ -233,7 +222,6 @@ describe('Agent package without an external node-pty installation', () => {
           trace_id: 'optional-pty-open-trace',
           agent_id: 'chatcc-test-agent',
           terminal_id: 'optional-pty-terminal',
-          session_id: 'optional-pty-session',
           workspace_id: workspaceID(canonicalWorkspace),
           workspace_path: canonicalWorkspace,
           cols: 80,

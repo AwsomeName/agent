@@ -124,7 +124,11 @@ describe('usage through production bridges and sync routes', () => {
     expect(routeToAction('POST', '/cclink-studio/v1/usage/sync')).toBe('usage.sync');
     expect(routeToAction('GET', '/cclink-studio/v1/usage/health')).toBe('usage.health');
     // The path policy permits only real workspace paths (the same policy used by runtime/session).
-    const runtime = new CCLinkStudioRemoteRuntime({ workspaceRoot: dir, usageStore: store, autoRefresh: false });
+    const runtime = new CCLinkStudioRemoteRuntime({
+      workspaceRoot: dir, usageStore: store, autoRefresh: false,
+      // capabilityProbe refreshes stale runtime metadata even with autoRefresh off.
+      utilityWorkerSupervisor: { run: async () => [] },
+    });
     const principal = { clientId: 'client-a', scopes: ['usage:read', 'server:meta'], workspaceRoots: [dir] };
     new UsageRun(store, { owner: 'other-client', cwd: dir, historical: true }).observe({ type: 'assistant', message: { id: 'http-call', usage: { input_tokens: 4 } } });
     const first = await runtime.handleAction('usage.sync', { version: 1, cwd: dir }, principal, 'trace-a');
