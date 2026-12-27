@@ -1,3 +1,4 @@
+const fs = require('fs');
 const { spawnSync } = require('child_process');
 
 function visibleKeys(keys, env) {
@@ -11,8 +12,13 @@ process.on('message', (message = {}) => {
     return;
   }
   if (message.kind === 'block') {
-    const delayMs = Number(message.payload?.delay_ms || 100);
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delayMs);
+    const sleeper = new Int32Array(new SharedArrayBuffer(4));
+    process.send({ type: 'blocking', job_id: message.job_id });
+    // Stay synchronously blocked until the parent removes the gate or kills
+    // this fixture on timeout. No race between a timer and a late reply.
+    const gate = message.payload?.gate;
+    if (!gate) Atomics.wait(sleeper, 0, 0);
+    else while (fs.existsSync(gate)) Atomics.wait(sleeper, 0, 0, 5);
   }
   if (message.kind === 'env_snapshot') {
     const keys = Array.isArray(message.payload?.keys) ? message.payload.keys : [];
