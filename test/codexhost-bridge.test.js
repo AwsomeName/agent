@@ -11,9 +11,10 @@ const secret = 'private-fixture-token';
 const route = { runtimeID: 'codexhost', sessionID: 'session', from: 'owner', targetRequestID: 'req' };
 const calls = [];
 const messages = [];
-let server, stream, bridge, url, snapshot, external, rejectStart, completion;
+let server, stream, bridge, url, snapshot, external, rejectStart, interruptFailures, completion;
 const sent = type => messages.filter(m => m.cc_type === type);
 const requests = suffix => calls.filter(c => c.url.endsWith(suffix)).map(c => c.data);
+const interrupts = () => requests('/rpc').filter(c => c.method === 'turn/interrupt');
 const text = () => sent('agent_text').map(m => m.content).join('');
 const changed = method => event({ type: 'changed', method });
 const event = fields => stream.write(JSON.stringify({ threadId, extra: 'unknown-private', ...fields }) + '\n');
@@ -42,6 +43,7 @@ beforeEach(async () => {
   calls.length = messages.length = 0;
   stream = null;
   rejectStart = false;
+  interruptFailures = 0;
   snapshot = current();
   external = { threadId, turn: { turnId }, status: 'running', result: { availability: 'pending' } };
   server = http.createServer(async (req, res) => {
@@ -62,6 +64,9 @@ beforeEach(async () => {
       if (data.method === 'turn/start') {
         if (rejectStart) return res.writeHead(500).end(secret);
         reply({ result: { turn: { id: turnId } } });
+      } else if (data.method === 'turn/interrupt' && interruptFailures > 0) {
+        interruptFailures--;
+        res.writeHead(400).end();
       } else reply({ result: { thread: { id: threadId } } });
     } else if (req.url === '/api/ch/v1/snapshot') reply({ result: snapshot });
     else if (req.url === '/api/ch/v1/respond') reply({ result: { resolved: true } });
@@ -75,7 +80,7 @@ beforeEach(async () => {
   url = 'http://127.0.0.1:' + server.address().port;
 });
 
-function start({ web = true, resume = '', restricted = false, callback = jest.fn() } = {}) {
+function start({ web = true, resume = '', restricted = false, callback = jest.fn(), interruptDelay } = {}) {
   const runtime = createRuntime('codexhost', { env: {
     HOME: __dirname,
     ...(web && { CHATCC_CODEXHOST_WEB_URL: url, CHATCC_CODEXHOST_WEB_TOKEN: secret }),
@@ -83,7 +88,7 @@ function start({ web = true, resume = '', restricted = false, callback = jest.fn
   } });
   bridge = new RuntimeBridge({
     sendCustomMessage: async (_to, cc_type, payload) => messages.push({ cc_type, ...payload }),
-  }, { runtime, pollMs: 15 });
+  }, { runtime, pollMs: 15, interruptDelay });
   completion = bridge.handleUserText('owner', 'hello', 'session', {
     cwd: __dirname, workspaceRestricted: restricted, requestId: 'req', runtimeID: 'codexhost', runtimeSessionID: resume,
     onRuntimeSessionId: callback,
@@ -176,6 +181,76 @@ test.each([true, false])('cancels the matching request only (web=%s)', async web
   expect(sent('stream_end')).toMatchObject([{ final_state: 'cancelled' }]);
   if (web) expect(requests('/rpc').at(-1)).toEqual({ method: 'turn/interrupt', params: { threadId, turnId } });
   else expect(requests('/thread/cancel')).toEqual([{ threadId }]);
+});
+
+test('Web Stop retries a rejected interrupt for the exact turn without resubmitting', async () => {
+  interruptFailures = 1;
+  const run = start();
+  await waitFor(() => sent('agent_status').length);
+  const stops = await Promise.all([bridge.cancelGeneration(route), bridge.cancelGeneration(route)]);
+  expect(stops).toMatchObject([{ ok: true, delivered: true }, { ok: true, delivered: true }]);
+  await run;
+  const expected = { method: 'turn/interrupt', params: { threadId, turnId } };
+  expect(interrupts()).toEqual([expected, expected]);
+  expect(requests('/rpc').filter(c => c.method === 'turn/start')).toHaveLength(1);
+  expect(sent('stream_end')).toMatchObject([{ final_state: 'cancelled' }]);
+});
+
+test('Web Stop does not retry after completion during backoff', async () => {
+  interruptFailures = 1;
+  const run = start({ interruptDelay: async () => {
+    snapshot = current('completed', 'done');
+    changed('turn/completed');
+    await completion;
+  } });
+  await waitFor(() => sent('agent_status').length);
+  const result = await bridge.cancelGeneration(route);
+  expect(result.ok).toBe(false);
+  expect(sent('stream_end')).toHaveLength(1);
+  await run;
+  expect(interrupts()).toHaveLength(1);
+  expect(sent('stream_end')).toMatchObject([{ final_state: 'completed' }]);
+});
+
+test.each(['replacement', 'changed ID', 'terminal snapshot'])(
+  'Web Stop abandons the retry after a %s', async change => {
+    interruptFailures = 1;
+    const run = start({ interruptDelay: async () => {
+      if (change === 'replacement') active.set('session', { ...turn });
+      if (change === 'changed ID') turn.turnId = 'turn-B';
+      if (change === 'terminal snapshot') turn.status = 'completed';
+    } });
+    await waitFor(() => sent('agent_status').length);
+    const { active } = bridge.bridge;
+    const turn = active.get('session');
+    try {
+      expect((await bridge.cancelGeneration(route)).ok).toBe(false);
+      expect(interrupts()).toHaveLength(1);
+    } finally {
+      active.set('session', turn);
+      turn.turnId = turnId;
+      turn.status = 'running';
+      snapshot = current('completed');
+      changed('turn/completed');
+      await run;
+    }
+  }
+);
+
+test('Web Stop exhaustion clears the pending cancel and leaves the turn running', async () => {
+  interruptFailures = 6;
+  const waits = [];
+  const run = start({ interruptDelay: async ms => { waits.push(ms); } });
+  await waitFor(() => sent('agent_status').length);
+  const result = await bridge.cancelGeneration(route);
+  interruptFailures = 0;
+  expect(result).toMatchObject({ ok: false, code: 'CONTROL_DELIVERY_FAILED', retryable: true });
+  expect(waits).toEqual([150, 300, 450, 600, 600]);
+  expect(interrupts()).toHaveLength(6);
+  expect(bridge.bridge.active.get('session').cancel).toBeNull();
+  expect(sent('stream_end')).toHaveLength(0);
+  expect((await bridge.cancelGeneration(route)).ok).toBe(true);
+  await run;
 });
 
 test('external delegation answers current questions and returns only the final result', async () => {

@@ -35,7 +35,27 @@ afterEach(async () => {
   await fs.rm(home, { recursive: true, force: true });
 });
 
-test('discovers private records without retaining credentials in metadata or bridge keys', async () => {
+test('prefers the top-level Web ready record and keeps authentication under web/', async () => {
+  await write('web/auth.json', { token: 'private-web' });
+  await write('web-service-ready.json', { address: url, pid: process.pid });
+  const options = { env: { HOME: home } };
+  expect((await discoverCodexHost(options)).preflight.mode).toBe('interactive');
+  await write('web/web-service-ready.json', { address: 'http://127.0.0.1:1' });
+  expect((await discoverEndpoints(options.env)).web?.url).toBe(url);
+});
+
+test.each([
+  { address: 'https://example.invalid' },
+  { address: 'http://127.0.0.1:1', pid: -1 },
+  { loginUrl: 'http://127.0.0.1:1' },
+])('falls back to the legacy Web address for an invalid top-level record %#', async record => {
+  await write('web-service-ready.json', record);
+  await write('web/web-service-ready.json', { address: url });
+  const { HOME, CHATCC_CODEXHOST_WEB_TOKEN } = env();
+  expect((await discoverEndpoints({ HOME, CHATCC_CODEXHOST_WEB_TOKEN })).web?.url).toBe(url);
+});
+
+test('discovers legacy private records without retaining credentials in metadata or bridge keys', async () => {
   await write('web/web-service-ready.json', { address: url + '/', loginUrl: url + '/?token=ignore-me' });
   await write('web/auth.json', { token: 'private-web' });
   await write('web/access-token.json', { id: 'other', secret: 'secondary' });

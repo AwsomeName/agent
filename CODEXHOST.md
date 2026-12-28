@@ -11,8 +11,11 @@ to check the adapter status. The Agent does not install or launch CodexHost.
 
 Use loopback origins without paths, query parameters or embedded credentials.
 The Agent checks the two channels concurrently for up to three seconds.
-It reads the Web address and private credentials from `~/.codexhost/web/`
-(`web-service-ready.json`, `auth.json` or `access-token.json`). External HTTP
+For Web discovery, the Agent checks `~/.codexhost/web-service-ready.json`
+first. If the record is missing or invalid, it checks the legacy path
+`~/.codexhost/web/web-service-ready.json`. Only the `address` field supplies
+the origin. Web credentials stay in `~/.codexhost/web/` (`auth.json` or
+`access-token.json`). External HTTP
 uses `~/.codexhost/cli-credentials.json` or an explicit client token with
 `~/.codexhost/external-client-endpoint.json`. Keep private files owner-only.
 A stored Web token requires the matching ready address. To switch to a different
@@ -28,6 +31,11 @@ requests continue to use the Agent's own handlers.
 Studio and restricted IM sessions check the reported thread workspace before
 resuming. A missing or different directory fails closed. Host policy governs
 tool execution. A redacted or incomplete approval must be handled in the Host.
+A Web interrupt can arrive before the Host registers a new turn. The Agent
+makes up to six attempts within a three-second retry window, using the same
+thread and turn IDs. Retries stop when the turn ends or changes. This window
+does not limit how long a turn can run.
+
 The External API cancels by thread. The Agent checks the current turn before
 cancel and verifies the receipt. Avoid concurrent writers on the same thread
 because the Host does not offer an atomic turn-specific cancel on that channel.

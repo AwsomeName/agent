@@ -10,6 +10,7 @@ const { CODEXHOST_RUNTIME_ID, discoverEndpoints } = require('./runtimes/codexhos
 const { openEvents, post } = require('./codexhost-http');
 
 const FRAME_LIMIT = Math.min(MAX_CUSTOM_DATA_BYTES, 11 * 1024) - 1024;
+const WEB_INTERRUPT_DELAYS_MS = [150, 300, 450, 600, 600];
 const terminal = new Set(['completed', 'failed', 'interrupted', 'cancelled']);
 const list = value => Array.isArray(value) ? value : [];
 const string = value => typeof value === 'string' ? value : '';
@@ -92,6 +93,7 @@ class CodexHostBridge {
     this.discover = () => discoverEndpoints(options.env);
     this.mode = options.mode;
     this.pollMs = options.pollMs || 1200;
+    this.interruptDelay = options.interruptDelay || delay;
     this.queue = new ProcessQueue(options);
     this.active = new Map();
     this.waiting = new Set();
@@ -346,6 +348,8 @@ class CodexHostBridge {
     turn.sequence = data.cursor.sequence;
     const current = [...list(data.turnsPage?.data), ...list(data.thread.turns)].find(t => t?.id === turn.turnId);
     if (!current && data.activeTurnId !== turn.turnId) return;
+    // A final text delivery can still be awaiting IM while Stop is backing off.
+    if (terminal.has(current?.status)) turn.status = current.status;
     for (const item of list(current?.items)) {
       if (item?.type === 'agentMessage') await this.text(turn, item.id, 0, item.text);
     }
@@ -503,6 +507,26 @@ class CodexHostBridge {
     return turn.cancel;
   }
 
+  async interruptWeb(turn, threadId, turnId) {
+    // A start receipt can precede registration of the active turn on the Host.
+    const { signal } = turn.controller;
+    const deadline = Date.now() + 3000;
+    for (let attempt = 0; ; attempt++) {
+      if (this.active.get(turn.ids.session_id) !== turn || turn.threadId !== threadId
+          || turn.turnId !== turnId || turn.ended || terminal.has(turn.status) || signal.aborted) {
+        throw new Error('Turn is no longer active');
+      }
+      try {
+        return await this.rpc(turn, 'turn/interrupt', { threadId, turnId });
+      } catch (error) {
+        const wait = WEB_INTERRUPT_DELAYS_MS[attempt];
+        if (wait === undefined || Date.now() + wait > deadline) throw error;
+        await this.interruptDelay(wait, undefined, { signal });
+        if (Date.now() > deadline) throw error;
+      }
+    }
+  }
+
   async interrupt(turn) {
     // Wait for an in-flight submission receipt so Stop targets exactly this turn.
     if (!turn.turnId) await new Promise(resolve => { turn.ready = resolve; });
@@ -513,7 +537,7 @@ class CodexHostBridge {
       if (turn.turnId) {
         const { threadId, turnId } = turn;
         if (turn.web) {
-          await this.rpc(turn, 'turn/interrupt', { threadId, turnId });
+          await this.interruptWeb(turn, threadId, turnId);
         } else {
           // The fallback API cancels by thread only. Check for an intervening turn.
           const latest = await this.post(turn, 'thread/read', { threadId, view: 'result' });

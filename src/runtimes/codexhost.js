@@ -45,7 +45,7 @@ function endpoint(address, token) {
 async function discoverEndpoints(env = process.env) {
   const root = path.join(env.HOME || env.USERPROFILE || os.homedir(), '.codexhost');
   const [ready, local, access, descriptor, cli] = await Promise.all([
-    readRecord(path.join(root, 'web/web-service-ready.json')),
+    readRecord(path.join(root, 'web-service-ready.json')),
     readRecord(path.join(root, 'web/auth.json'), true),
     readRecord(path.join(root, 'web/access-token.json'), true),
     readRecord(path.join(root, 'external-client-endpoint.json')),
@@ -64,10 +64,16 @@ async function discoverEndpoints(env = process.env) {
   // Never send an on-disk Web credential to an unrelated override port.
   const webToken = env.CHATCC_CODEXHOST_WEB_TOKEN;
   const webAddress = env.CHATCC_CODEXHOST_WEB_URL;
-  const localWeb = endpoint(ready.address, local.token || access.secret);
+  const credential = webToken || local.token || access.secret;
+  let readyAddress = ready.address;
+  if (credential && !(webToken && webAddress) && !endpoint(readyAddress, credential)) {
+    const legacy = await readRecord(path.join(root, 'web/web-service-ready.json'));
+    readyAddress = legacy.address || readyAddress;
+  }
+  const localWeb = endpoint(readyAddress, credential);
   const web = webToken
-    ? endpoint(webAddress || ready.address || 'http://127.0.0.1:4400', webToken)
-    : !webAddress || endpoint(webAddress, localWeb?.token)?.url === localWeb?.url ? localWeb : null;
+    ? endpoint(webAddress || readyAddress || 'http://127.0.0.1:4400', webToken)
+    : !webAddress || endpoint(webAddress, credential)?.url === localWeb?.url ? localWeb : null;
   // Never parse loginUrl or accept credentials embedded in an address.
   return {
     web,
