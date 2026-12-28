@@ -6,7 +6,7 @@ kind: tool
 updated: 2026-12-28
 reviewed: 2026-12-28
 phase: 测试
-dev: 0.8.62
+dev: 0.8.63
 ---
 
 # CCLink Agent
@@ -19,7 +19,7 @@ CCLink Agent 在用户控制的主机上运行，让已授权的客户端访问�
 - 当前重点：验证 Studio 持久终端在真实客户端断线后的续接、降级提示和 Linux arm64 兼容性。
 - 统计范围：主机端工程验证。设备实装、真人验收和客户端版本分别核实。
 - 精选：AG-001 AG-006 AG-011 AG-016 AG-017 AG-021
-- 版本说明：[chatcc-agent 0.8.62](package.json) 对应 [v0.8.62](https://github.com/AwsomeName/agent/tree/v0.8.62)。已在 [npm](https://www.npmjs.com/package/chatcc-agent/v/0.8.62) 发布，gitHead 对应 [f92fdf1](https://github.com/AwsomeName/agent/commit/f92fdf18d52290cbbf105bd5af06ae603421f31e)。
+- 版本说明：[0.8.63](package.json) 正在验证。上一版 0.8.62 对应 [v0.8.62](https://github.com/AwsomeName/agent/tree/v0.8.62)。已在 [npm](https://www.npmjs.com/package/chatcc-agent/v/0.8.62) 发布，gitHead 对应 [f92fdf1](https://github.com/AwsomeName/agent/commit/f92fdf18d52290cbbf105bd5af06ae603421f31e)。
 - 源码：[AwsomeName/agent](https://github.com/AwsomeName/agent) · main · MIT
 
 ## 研发进度
@@ -48,7 +48,7 @@ CCLink Agent 在用户控制的主机上运行，让已授权的客户端访问�
 | AG-021 | 核对发布历史与实际部署 | 工作 | P1 | 待核实 | 按主机核对安装、升级与实际运行版本，区分客户端覆盖范围 | [版本说明](README.md) |
 | AG-022 | Android 与 iOS 手机支持（期望） | 工作 | P2 | 待核实 | 按平台核对既有 App 能力和远程项目缺口，分别留存真机结果 | [原备忘、会话兼容](test/remote-workspace-session.test.js) |
 | AG-023 | 开放第三方接入协议（期望） | 工作 | P2 | 待核实 | 评估协议范围、鉴权、能力发现、版本兼容与最小客户端示例 | [原备忘、协议实现](src/remote-protocol.js) |
-| AG-024 | CodexHost 可选 HTTP 适配器 | 工作 | P2 | 待验收 | 模拟服务通过，待核对真实服务与客户端操作 | [接入说明](CODEXHOST.md) |
+| AG-024 | CodexHost 可选 HTTP 适配器 | 工作 | P2 | 待验收 | 已修复真机发现路径与立即停止时序，待客户端端到端验收 | [接入说明](CODEXHOST.md) |
 
 ## 功能清单
 
@@ -71,6 +71,7 @@ CCLink Agent 在用户控制的主机上运行，让已授权的客户端访问�
 | 2026-12-21 | 0.8.51 隔离回归出现退出异常，完整记录保留在历史报告中。 | [回归记录](P0_REGRESSION.md) |
 | 2026-12-27 | 0.8.61 随包提供四种 Unix 预编译文件。Studio 可发现能力、打开独立终端、按游标重连并续租。 | [终端契约与验证](PTY_TERMINAL_PLAN.md) |
 | 2026-12-28 | 0.8.62 整合 Claude 与文件模块拆分、回放和用量验证、订阅查询与可选 CodexHost。 | [工程说明](README.md) |
+| 2026-12-28 | 0.8.63 优先读取 CodexHost 顶层 Web 就绪记录，兼容旧路径。立即停止时仅对原线程、原轮次有限重试。 | [接入说明](CODEXHOST.md) |
 
 ### 发布
 
