@@ -37,6 +37,14 @@ before parsing. Ignore duplicate parts. Conflicting counts invalidate a request.
 Each device can have eight incomplete requests. Discard incomplete groups
 after 60 seconds.
 
+Requests and `thread_response` frames omit `seq`. Every `thread_event` frame,
+including a single part or a reset, carries an integer `seq` in the envelope.
+All parts of one event message share that value. The 11 KiB limit includes it.
+Group event parts by **(`request_id`, `seq`)** before checking part counts or
+duplicates. Adjacent messages may have identical part counts and arrive
+interleaved. After reassembly, compare the body's `seq` with the envelope's
+`seq`. On mismatch discard the message and reopen the thread.
+
 With verified text-field encryption, replace `body` with `body_e2ee` on every
 part. Use the existing v2 handshake and directional keys. Join these four
 strings with U+001F for the authenticated field context.
@@ -44,7 +52,12 @@ strings with U+001F for the authenticated field context.
 1. The exact `cc_type`
 2. The exact `request_id`
 3. An empty string for the session
-4. `body:<part>/<parts>`, for example `body:0/2`
+4. For `thread_event` use `body:<seq>:<part>/<parts>` with the envelope sequence,
+   for example `body:7:0/2`. Requests and responses use `body:<part>/<parts>`,
+   for example `body:0/2`.
+
+Changing an encrypted event's outer sequence invalidates authentication.
+Discard the failed part. Never retry with a different field context.
 
 Keep paths, titles, text, commands, interactions and error details inside the
 body. A verified device sending plaintext gets `ENCRYPTION_REQUIRED`. If the
@@ -146,7 +159,8 @@ Renew every 45 seconds in the foreground and close on leaving. Each lease lasts
 120 seconds. A fifth subscription expires the oldest one for that device.
 A `thread_event` uses the subscription UUID as `request_id`. Its body has a
 `seq` starting at `next_seq` and an `events` array. Increment once per assembled
-message. Text appends coalesce for 300 ms and flush before other changes.
+message. Apply complete messages in sequence order even when a later message
+finishes first. Text appends coalesce for 300 ms and flush before other changes.
 Large batches and long appends span consecutive event messages with their
 own sequence numbers and UTF-16 offsets. An interaction update is always a
 single full replacement.
@@ -169,4 +183,8 @@ rules. Push previews contain no conversation text, commands or paths.
 include plaintext frames, authenticated contexts, fixed directional keys in
 hex, base64 nonces and ciphertext, a multipart request, compact snapshots,
 a takeover retry with the same message UUID and a timed event sequence.
+In `interleaved.arrival`, each pair of zero-based indices selects
+`messages[message].frames[part]`. Sequence 2 completes before sequence 1.
+The `tampered` case changes only the outer sequence of an encrypted part
+and must fail authentication.
 Fixed keys and nonces are for tests only.

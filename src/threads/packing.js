@@ -126,14 +126,15 @@ function snapshotParts(data) {
 
 function eventParts(seq, events) {
   const encoded = serializeBody({ seq, events });
-  const original = trySplit(encoded);
+  const original = trySplit(encoded, 32, seq);
   if (original) return [original];
 
   // Redact before slicing. Each logical event message gets its own sequence
   // number, and all its transport parts stay adjacent on the client queue.
   const result = [];
   function append(batch) {
-    const pack = entries => trySplit(JSON.stringify({ seq: seq + result.length, events: entries }));
+    const current = seq + result.length;
+    const pack = entries => trySplit(JSON.stringify({ seq: current, events: entries }), 32, current);
     const parts = pack(batch);
     if (parts) {
       result.push(parts);

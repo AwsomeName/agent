@@ -58,12 +58,12 @@ function serializeBody(body) {
 }
 
 function splitBody(body) {
-  const chunks = trySplit(serializeBody(body));
+  const chunks = trySplit(serializeBody(body), 32, body.seq);
   if (!chunks) throw failure('INTERNAL');
   return chunks;
 }
 
-function trySplit(text, limit = 32) {
+function trySplit(text, limit = 32, seq) {
   if (Buffer.byteLength(text) > limit * PART_BYTES) return null;
   const chunks = [];
   let bytes = 0;
@@ -71,7 +71,8 @@ function trySplit(text, limit = 32) {
   let start = 0;
   let pos = 0;
   // The plain JSON envelope quotes the already serialized JSON a second time.
-  const budget = Math.max(64, FRAME_BYTES - 160);
+  const seqBytes = seq === undefined ? 0 : Buffer.byteLength(`,"seq":${seq}`);
+  const budget = Math.max(64, FRAME_BYTES - 160 - seqBytes);
   for (const char of text) {
     const size = Buffer.byteLength(char);
     const wireSize = size + Number(char === '"' || char === '\\');

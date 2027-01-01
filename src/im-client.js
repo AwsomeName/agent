@@ -45,7 +45,7 @@ class IMClient {
     this._e2eeBootstrapInFlight = new Map();
     this._e2eeBootstrapHandled = new Map();
 
-    // Persistent monotonic sequence stamped onto every outgoing message as
+    // Persistent monotonic sequence stamped onto standard outgoing messages as
     // `seq`, so the iOS client can order messages by real send order instead
     // of unreliable arrival order. Falls back to ~/.chatcc/seq.json when the
     // caller (tests) doesn't pass a path.
@@ -711,22 +711,26 @@ class IMClient {
   async _sendCustomMessageNow(to, ccType, payload = {}, pushOptions = null) {
     this._assertTrustedRecipient(to);
     requestLifecycle.mark('send_started', { outbound_cc_type: ccType });
-    // Stamp a monotonic seq onto every outgoing message (including chunks).
-    // The iOS client uses it as the authoritative sort key. Placed here so it
-    // is impossible to send without one — this is the sole send path.
-    // traceId：当前请求上下文有就带上，跨 hop 续链。
-    const traceId = require('./trace').getTraceId();
-    payload = { ...payload, seq: this._seqStore.next() };
-    if (ccType === 'server_meta') {
-      payload.agent_id = this.userID;
-    }
-    if (traceId) {
-      payload.trace_id = traceId;
-      payload.traceId = payload.traceId || traceId;
-    }
     const thread = ccType === 'thread_event' || ccType === 'thread_response';
+    // Thread events use one subscription sequence across all their parts.
+    // Only the standard envelope uses the global per-frame sort key.
+    if (ccType === 'thread_event' && (!Number.isSafeInteger(payload.seq) || payload.seq < 1)) {
+      throw new Error('Invalid thread event sequence');
+    }
+    if (!thread) {
+      const traceId = require('./trace').getTraceId();
+      payload = { ...payload, seq: this._seqStore.next() };
+      if (ccType === 'server_meta') {
+        payload.agent_id = this.userID;
+      }
+      if (traceId) {
+        payload.trace_id = traceId;
+        payload.traceId = payload.traceId || traceId;
+      }
+    }
     const envelope = sanitizeOutgoingCustomMessage(thread ? {
       cc_type: ccType, v: 1, request_id: payload.request_id,
+      ...(ccType === 'thread_event' && { seq: payload.seq }),
       part: payload.part, parts: payload.parts, body: payload.body,
     } : {
       cc_type: ccType,

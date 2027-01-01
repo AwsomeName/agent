@@ -103,12 +103,13 @@ class Subscriptions {
   }
 
   async deliver(sub, events, push) {
-    const batches = eventParts(sub.seq, events);
+    const firstSeq = sub.seq;
+    const batches = eventParts(firstSeq, events);
     sub.seq += batches.length;
     const valid = () => this.active(sub) && !sub.failed;
-    await Promise.all(batches.map((chunks, i) => sub.client.send(
-      'thread_event', sub.id, chunks, valid, i === batches.length - 1 ? push : null
-    )));
+    await Promise.all(batches.map((chunks, i) => sub.client.send('thread_event', sub.id, chunks, {
+      seq: firstSeq + i, valid, push: i === batches.length - 1 ? push : null,
+    })));
   }
 
   emit(sub, events, push) {
@@ -131,7 +132,7 @@ class Subscriptions {
     const attempt = () => {
       if (!this.active(sub)) return;
       const body = { seq: sub.seq++, events: [{ type: 'reset', reason }] };
-      sub.client.send('thread_event', sub.id, splitBody(body), () => this.active(sub))
+      sub.client.send('thread_event', sub.id, splitBody(body), { seq: body.seq, valid: () => this.active(sub) })
         .then(() => this.close(sub), () => {
           if (!this.active(sub)) return;
           sub.retry = setTimeout(attempt, 1000);

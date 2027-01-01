@@ -29,7 +29,8 @@ function request(op, body = { workspace_path: root }) {
     part: 0, parts: 1, body: JSON.stringify(body) };
 }
 function context(f) {
-  return [f.cc_type, f.request_id, '', 'body:' + f.part + '/' + f.parts].join('\u001f');
+  const prefix = f.cc_type === 'thread_event' ? 'body:' + f.seq + ':' : 'body:';
+  return [f.cc_type, f.request_id, '', prefix + f.part + '/' + f.parts].join('\u001f');
 }
 function encrypt({ body, ...outer }) {
   return { ...outer, body_e2ee: encryptText(body, {
@@ -77,11 +78,16 @@ afterEach(async () => {
 
 test('shared vectors reproduce each field context, nonce and ciphertext', () => {
   for (const vector of [vectors.list, vectors.multipart, vectors.response, vectors.error,
-    vectors.open_preview, vectors.history_preview, ...vectors.takeover, ...vectors.merged.output]) {
+    vectors.open_preview, vectors.history_preview, ...vectors.takeover, ...vectors.merged.output,
+    ...vectors.interleaved.messages]) {
     const inbound = vector.direction === 'app_to_agent';
     expect(splitBody(vector.body)).toEqual(vector.frames.map(f => f.plain.body));
     for (const { plain, encrypted, field_context } of vector.frames) {
       const { message_id, nonce } = encrypted.body_e2ee;
+      for (const frame of [plain, encrypted]) {
+        if (frame.cc_type === 'thread_event') expect(frame.seq).toBe(vector.body.seq);
+        else expect(frame).not.toHaveProperty('seq');
+      }
       expect(field_context).toBe(context(plain));
       expect(encryptText(plain.body, {
         sender: inbound ? app : agent, recipient: inbound ? agent : app,
@@ -92,6 +98,76 @@ test('shared vectors reproduce each field context, nonce and ciphertext', () => 
     }
   }
   expect(errorBody(failure('TURN_CHANGED', { active_turn_id: 't2' }))).toEqual(vectors.error.body);
+});
+
+// Model the receiving App. Complete groups can arrive ahead of an earlier seq.
+function assembleEvents(arrivals) {
+  const groups = new Map();
+  const complete = [];
+  for (const frame of arrivals) {
+    const key = frame.request_id + ':' + frame.seq;
+    if (!groups.has(key)) groups.set(key, Array(frame.parts).fill(null));
+    const parts = groups.get(key);
+    parts[frame.part] = frame.body ?? decrypt(frame);
+    if (parts.includes(null)) continue;
+    groups.delete(key);
+    const body = JSON.parse(parts.join(''));
+    if (frame.seq !== body.seq) throw new Error('Reopen thread');
+    complete.push(body);
+  }
+  return complete;
+}
+
+test.each(['plain', 'encrypted'])('interleaved %s event parts stay grouped by subscription and sequence', async mode => {
+  const { messages, arrival } = vectors.interleaved;
+  const expected = [messages[1].body, messages[0].body];
+  expect(assembleEvents(arrival.map(({ message, part }) => messages[message].frames[part][mode]))).toEqual(expected);
+
+  service.open = async () => ({ watch: { id: 'watch', close() {} }, turns: [] });
+  const open = request('open', { workspace_path: root, thread_id: 'th' });
+  if (mode === 'plain') {
+    transport.forgetClient(app);
+    record = null;
+    await incoming(open);
+  } else {
+    await incoming(encrypt(open));
+  }
+  const response = frames.shift();
+  expect(response).not.toHaveProperty('seq');
+  const { subscription_id } = JSON.parse(response.body ?? decrypt(response)).data;
+  for (const { body } of messages) service.emit('event', { watchId: 'watch', event: body.events[0] });
+  await new Promise(resolve => setImmediate(resolve));
+  expect(frames).toHaveLength(4);
+  frames.forEach((frame, i) => {
+    expect(frame).toMatchObject({ cc_type: 'thread_event', request_id: subscription_id,
+      seq: Math.floor(i / 2) + 1, part: i % 2, parts: 2 });
+    expect(frame).toHaveProperty(mode === 'plain' ? 'body' : 'body_e2ee');
+    expect(Buffer.byteLength(JSON.stringify(frame))).toBeLessThanOrEqual(11264);
+  });
+  expect(assembleEvents(arrival.map(({ message, part }) => frames[message * 2 + part]))).toEqual(expected);
+});
+
+test('a swapped sequence fails authentication or requires a fresh snapshot for plaintext', () => {
+  const { messages, tampered } = vectors.interleaved;
+  const parts = messages[0].frames;
+  expect(tampered.encrypted).toEqual({ ...parts[1].encrypted, seq: 2 });
+  expect(() => decrypt(tampered.encrypted)).toThrow(expect.objectContaining({ code: tampered.expected_error }));
+  expect(() => assembleEvents(parts.map(({ plain }) => ({ ...plain, seq: 2 })))).toThrow('Reopen thread');
+});
+
+test('event frames account for a long sequence and double escaping in the plaintext budget', async () => {
+  record = null;
+  transport.forgetClient(app);
+  const seq = Number.MAX_SAFE_INTEGER;
+  const body = { seq, events: [{ type: 'text_append', text: '"'.repeat(12000) }] };
+  const chunks = splitBody(body);
+  const request_id = randomUUID();
+  for (const [part, text] of chunks.entries()) {
+    await im.sendCustomMessage(app, 'thread_event', { request_id, seq, part, parts: chunks.length, body: text });
+  }
+  for (const frame of frames) expect(Buffer.byteLength(JSON.stringify(frame))).toBeLessThanOrEqual(11264);
+  expect(assembleEvents(frames)).toEqual([body]);
+  await expect(im.sendCustomMessage(app, 'thread_event', { request_id })).rejects.toThrow(/sequence/);
 });
 
 test('encrypted multipart in both directions survives reordering, duplicate parts, Unicode and the IM budget', async () => {

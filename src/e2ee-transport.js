@@ -24,6 +24,11 @@ const OUTBOUND_TEXT_FIELDS = Object.freeze({
   stream_end: ['final_text'],
 });
 
+function threadBodyPath(frame) {
+  const part = `${frame.part}/${frame.parts}`;
+  return frame.cc_type === 'thread_event' ? `body:${frame.seq}:${part}` : `body:${part}`;
+}
+
 class E2EETransport {
   constructor(options = {}) {
     this.agentID = options.agentID || '';
@@ -386,7 +391,7 @@ class E2EETransport {
     if (!record || frame.body !== undefined || validateTextEnvelope(frame.body_e2ee) !== record.key_id) {
       throw new Error('Thread encryption required');
     }
-    return this._decryptField(clientID, frame, `body:${frame.part}/${frame.parts}`,
+    return this._decryptField(clientID, frame, threadBodyPath(frame),
       frame.body_e2ee, this.keyStore.keyMaterial(record, 'app_to_agent'));
   }
 
@@ -396,7 +401,7 @@ class E2EETransport {
       const { body, ...outer } = inner;
       const frame = record ? {
         ...outer,
-        body_e2ee: this._encryptField(clientID, inner, `body:${inner.part}/${inner.parts}`, body, record),
+        body_e2ee: this._encryptField(clientID, inner, threadBodyPath(inner), body, record),
       } : inner;
       if (Buffer.byteLength(JSON.stringify(frame)) > Math.min(options.maxBytes || Infinity, 11 * 1024)) {
         throw new Error('Thread frame exceeds IM budget');

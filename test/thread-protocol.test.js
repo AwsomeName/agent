@@ -64,11 +64,20 @@ function connect(overrides = {}) {
     const selected = frames.filter(row => row.to === to && (!id || row.payload.request_id === id));
     const results = [];
     let text = '';
-    for (const { payload } of selected) {
+    let seq;
+    for (const { type, payload } of selected) {
       expect(Buffer.byteLength(payload.body)).toBeLessThanOrEqual(6500);
+      if (type === 'thread_event') {
+        if (payload.part === 0) seq = payload.seq;
+        expect(payload.seq).toBe(seq);
+      } else {
+        expect(payload).not.toHaveProperty('seq');
+      }
       text += payload.body;
       if (payload.part + 1 === payload.parts) {
-        results.push(JSON.parse(text));
+        const body = JSON.parse(text);
+        if (type === 'thread_event') expect(payload.seq).toBe(body.seq);
+        results.push(body);
         text = '';
       }
     }

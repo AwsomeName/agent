@@ -89,11 +89,12 @@ class ThreadProtocol {
         id, requests: new Requests(this.now), subscriptions: new Map(),
         valid: () => !this.closed && this.paired.has(id) && this.clients.get(id) === client,
         tail: Promise.resolve(),
-        send: (type, requestID, chunks, valid = client.valid, push = null) => {
+        send: (type, requestID, chunks, { valid = client.valid, push = null, seq } = {}) => {
           const task = client.tail.then(async () => {
             for (let part = 0; part < chunks.length; part++) {
               if (!valid()) return;
               const payload = { v: 1, request_id: requestID, part, parts: chunks.length, body: chunks[part] };
+              if (type === 'thread_event') payload.seq = seq;
               await this.im.sendCustomMessage(id, type, payload, part === chunks.length - 1 ? push : null);
             }
           });
