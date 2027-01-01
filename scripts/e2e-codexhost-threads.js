@@ -1,12 +1,14 @@
 #!/usr/bin/env node
 // Live, opt-in acceptance test. Consumes model quota and archives its own threads.
-// node scripts/e2e-codexhost-threads.js [--ai codex|claude-code|antigravity] [--case 1..9]
+// node scripts/e2e-codexhost-threads.js [--ai codex|claude-code|antigravity] [--case 1..9|4a|4b|5a|6a]
+// 4b uses a local Codex CLI (override with CODEX_BIN) and the native Codex
+// profile visible to the Host. Its cwd, HOME and temporary files are isolated.
 // Only directory enumeration reads existing projects. Output is counts and check codes only.
 'use strict';
 
 const fs = require('fs');
 const path = require('path');
-const { fork } = require('child_process');
+const { fork, spawn } = require('child_process');
 const { EventEmitter, once } = require('events');
 const { createHash, createHmac, hkdfSync, createCipheriv, createDecipheriv,
   randomBytes, randomUUID: uuid, timingSafeEqual } = require('crypto');
@@ -149,7 +151,8 @@ function mac(frame, key, direction) {
 }
 
 function aad(frame, envelope, from, to) {
-  const context = [frame.cc_type, frame.request_id, '', 'body:' + frame.part + '/' + frame.parts].join('\x1f');
+  const prefix = frame.cc_type === 'thread_event' ? 'body:' + frame.seq + ':' : 'body:';
+  const context = [frame.cc_type, frame.request_id, '', prefix + frame.part + '/' + frame.parts].join('\x1f');
   return Buffer.from(['cclink-e2ee-text-v1', '1', envelope.key_id, envelope.message_id, from, to, context].join('\0'));
 }
 
@@ -181,6 +184,7 @@ class Phone {
     this.tx = kdf(master, 'app-to-agent');
     this.rx = kdf(master, 'agent-to-app');
     this.replies = new Map();
+    this.replyParts = new WeakMap();
     this.partial = new Map();
     this.views = new Map();
     this.messages = new Set();
@@ -236,6 +240,8 @@ class Phone {
       !['title', 'command', 'workspace_path', 'text', 'error', 'message'].some(k => k in f) &&
       f.v === 1 && Number.isInteger(f.parts) && f.parts > 0 && f.parts <= 32 &&
       Number.isInteger(f.part) && f.part >= 0 && f.part < f.parts, 'INVALID_FRAME');
+    if (f.cc_type === 'thread_event') check(Number.isSafeInteger(f.seq) && f.seq > 0, 'EVENT_SEQ');
+    else check(!('seq' in f), 'RESPONSE_SEQ');
     if (this.network) return this.network(f);
     this.consume(f);
   }
@@ -256,23 +262,26 @@ class Phone {
     check(buf.length <= 6500, 'PART_SIZE');
     this.messages.add(box.message_id);
     const id = f.request_id;
-    let group = this.partial.get(id);
+    const key = f.cc_type === 'thread_event' ? JSON.stringify([id, f.seq]) : id;
+    let group = this.partial.get(key);
     if (!group || Date.now() >= group.expires) {
       group = { expires: Date.now() + 60000, type: f.cc_type, parts: f.parts, chunks: new Map() };
-      this.partial.set(id, group);
+      this.partial.set(key, group);
     }
     check(group.parts === f.parts && group.type === f.cc_type, 'PART_MISMATCH');
     if (!group.chunks.has(f.part)) group.chunks.set(f.part, text);
     if (group.chunks.size !== group.parts) return;
-    this.partial.delete(id);
+    this.partial.delete(key);
     const payload = JSON.parse(Array.from({ length: f.parts }, (_, i) => group.chunks.get(i)).join(''));
     if (f.cc_type === 'thread_response') {
       check(!this.replies.has(id) && (payload.ok === true ? !!payload.data :
         payload.ok === false && typeof payload.error?.retryable === 'boolean' &&
         payload.error.code && payload.error.message), 'INVALID_RESPONSE');
+      if (payload.ok) this.replyParts.set(payload.data, group.parts);
       this.replies.set(id, payload);
     } else {
       check(f.cc_type === 'thread_event', 'UNKNOWN_FRAME');
+      check(payload.seq === f.seq, 'SEQ_MISMATCH');
       const view = this.views.get(id);
       if (view) view.apply(payload);
       else (this.early ||= []).push({ id, payload });
@@ -323,6 +332,8 @@ class View {
 
   attach(data) {
     this.gap = null;
+    this.missing = null;
+    this.pending = new Map();
     this.data = data;
     this.id = data.subscription_id;
     this.next = data.next_seq;
@@ -336,6 +347,7 @@ class View {
   }
 
   async close() {
+    clearTimeout(this.missing);
     clearInterval(this.timer);
     this.phone.views.delete(this.id);
     if (!this.phone.removed) await this.phone.request('close', { subscription_id: this.id });
@@ -344,10 +356,21 @@ class View {
   apply({ seq, events }) {
     check(Number.isSafeInteger(seq) && Array.isArray(events), 'EVENT_SHAPE');
     if (this.gap || seq < this.next) return;
-    if (seq !== this.next++) {
-      this.gap = 'SEQ';
-      return;
+    if (!this.pending.has(seq)) this.pending.set(seq, events);
+    while (!this.gap && this.pending.has(this.next)) {
+      const batch = this.pending.get(this.next);
+      this.pending.delete(this.next++);
+      this.merge(batch);
     }
+    if (this.gap || !this.pending.size) {
+      clearTimeout(this.missing);
+      this.missing = null;
+    } else if (!this.missing) {
+      this.missing = setTimeout(() => { this.gap = 'SEQ'; }, 3000);
+    }
+  }
+
+  merge(events) {
     for (const e of events) {
       this.events.push(e);
       if (e.type === 'reset') {
@@ -466,6 +489,7 @@ class Desktop {
   constructor(web, ai, home, model) {
     Object.assign(this, { web, ai, home, model });
     this.owned = new Map();
+    this.cold = new Set();
     this.events = [];
   }
 
@@ -530,12 +554,20 @@ class Desktop {
 
   async end(scope, id, expected = 'completed') {
     let missing = 0;
+    let interruptedAt;
     return until(this.ai + '_TURN', async () => {
       const s = await this.read(scope);
       const t = rawTurn(s, id);
       check(!s.interactions.length, 'UNEXPECTED_APPROVAL');
       if (!s.activeTurnId && !terminal(t)) check(++missing < 40, 'MISSING_TURN');
       if (s.activeTurnId === id || !terminal(t)) return;
+      // A native turn can briefly appear interrupted before its start is
+      // visible. Re-read that snapshot without ever resubmitting the turn.
+      if (this.ai === 'codex' && expected === 'completed' && t.status === 'interrupted' &&
+          !this.events.some(e => e.id === scope.thread_id && e.turn === id && e.status === 'interrupted')) {
+        interruptedAt ||= Date.now();
+        if (Date.now() - interruptedAt < 2000) return;
+      }
       check(!expected || t.status === expected, 'TURN_' + t.status.toUpperCase());
       return t;
     });
@@ -546,8 +578,9 @@ class Desktop {
     for (const [thread_id, workspace_path] of this.owned) {
       const scope = { thread_id, workspace_path };
       try {
-        const s = await this.read(scope);
-        if (s.activeTurnId) {
+        // A native snapshot may implicitly resume a cold thread.
+        const s = this.cold.has(thread_id) ? null : await this.read(scope);
+        if (s?.activeTurnId) {
           await this.call(scope, 'turn/interrupt', { turnId: s.activeTurnId });
           while ((await this.read(scope)).activeTurnId) await sleep(200);
         }
@@ -575,8 +608,8 @@ async function compare(view, turn, live = true) {
 
 async function dialogue({ a, b }, pc) {
   const cwd = temporary(pc.home);
-  const marker = uuid().slice(0, 8);
-  const text = 'No tools. Reply only ' + marker;
+  const marker = 'PEAR' + randomBytes(3).toString('hex').toUpperCase();
+  const text = 'Remember this code for this chat. Reply with exactly ' + marker + '. No tools.';
   const body = { ...sendBody({ workspace_path: cwd, thread_id: null }, text),
     new_thread: { ai: pc.ai, model: pc.model.id, permission_mode: pc.ai === 'codex' ? ':read-only' : 'default' } };
   let receipt;
@@ -592,7 +625,8 @@ async function dialogue({ a, b }, pc) {
   }
   const scope = { thread_id: receipt.thread_id, workspace_path: cwd };
   const first = await pc.end(scope, receipt.turn_id);
-  check(inputs(first).includes(text) && outputs(first).join('').includes(marker), 'FIRST_MARKER');
+  check(inputs(first).includes(text), 'FIRST_INPUT');
+  check(outputs(first).join('').includes(marker), 'FIRST_MARKER');
   const views = await Promise.all([a.open(scope), b.open(scope)]);
   for (const v of views) await compare(v, first, false);
   const second = await pc.end(scope, await pc.send(scope, 'Repeat the previous code only. No tools.'));
@@ -760,32 +794,114 @@ async function deduplicate(pair, pc) {
   check(!snapshot.activeTurnId && all.length === 2 && [first, second].every(body =>
     all.filter(text => text === body.text).length === 1), 'DUPLICATE_EXECUTION');
   report(pc.ai, 4, 'restart', { inputs: all.length, recovered: !!retry });
+}
 
-  if (pc.ai === 'codex') {
-    // Never borrow an existing external conversation to force a takeover.
-    const v = await a.open(scope);
-    await v.close();
-    if (v.data.thread.control !== 'confirm') return report(pc.ai, '4-takeover', 'skipped');
-    await run(pc.ai, '4-takeover', async () => {
-      const pending = task();
-      await a.request('send', pending, ['TAKEOVER_REQUIRED']);
-      const accepted = await a.request('send', { ...pending, confirm_takeover: true });
-      const t = await pc.end(scope, accepted.turn_id);
-      check(inputs(t).includes(pending.text), 'TAKEOVER_RETRY');
-    });
-  } else await run(pc.ai, '4-busy', async () => {
-    const id = await pc.send(scope, 'Without tools, list 80 English nouns.');
-    const pending = task();
-    const busy = await a.request('send', pending, ['THREAD_BUSY']);
-    check(busy.data?.active_turn_id === id, 'BUSY_ID');
-    await pc.end(scope, id);
-    const idle = await pc.read(scope);
-    check(!idle.activeTurnId && !idle.turnsPage.data.flatMap(inputs).includes(pending.text), 'BUSY_QUEUED');
-    report(pc.ai, '4-busy', 'retry', { active: false, firstRetryable: busy.retryable });
-    const accepted = await a.request('send', pending);
-    const t = await pc.end(scope, accepted.turn_id);
-    check(inputs(t).includes(pending.text), 'BUSY_RETRY');
+async function busy({ a }, pc) {
+  const scope = await pc.create();
+  const id = await pc.send(scope, 'Without tools, list 80 English nouns.');
+  const pending = sendBody(scope, 'No tools. Reply only ' + uuid().slice(0, 8));
+  const rejection = await a.request('send', pending, ['THREAD_BUSY']);
+  check(rejection.data?.active_turn_id === id, 'BUSY_ID');
+  await pc.end(scope, id);
+  const idle = await pc.read(scope);
+  check(!idle.activeTurnId && !idle.turnsPage.data.flatMap(inputs).includes(pending.text), 'BUSY_QUEUED');
+  report(pc.ai, '4a', 'retry', { active: false, firstRetryable: rejection.retryable });
+  const accepted = await a.request('send', pending);
+  await pc.end(scope, accepted.turn_id);
+  const replay = await a.request('send', pending);
+  const all = (await pc.read(scope)).turnsPage.data.flatMap(inputs);
+  check(replay.turn_id === accepted.turn_id && all.filter(text => text === pending.text).length === 1, 'BUSY_RETRY');
+}
+
+function localCodex() {
+  if (process.env.CODEX_BIN) return process.env.CODEX_BIN;
+  const dirs = process.env.PATH.split(path.delimiter);
+  const candidates = dirs.map(dir => path.join(dir, 'codex'));
+  for (const dir of dirs) {
+    if (path.basename(dir) === 'codex-path') candidates.push(path.resolve(dir, '../bin/codex'));
+  }
+  return candidates.find(file => path.isAbsolute(file) && fs.existsSync(file)) || 'codex';
+}
+
+async function takeover({ a, home }, pc) {
+  const cwd = temporary(home);
+  const seed = 'No tools. Reply only ' + uuid().slice(0, 8);
+  // Only this outside writer needs the native profile. Do not inherit the
+  // current session ID, Agent credentials or a remote app-server override.
+  // 'codex exec' creates an exec-source thread omitted from the regular
+  // directory. Use a standalone stdio Codex session for a user thread.
+  const cli = spawn(localCodex(), ['app-server', '--stdio', '--log-dir', home], {
+    cwd, stdio: ['pipe', 'pipe', 'ignore'], env: {
+      PATH: process.env.PATH, HOME: home, USERPROFILE: home, TMPDIR: home, TMP: home, TEMP: home,
+      CODEX_HOME: process.env.CODEX_HOME || path.join(require('os').homedir(), '.codex'),
+    },
   });
+  const send = frame => cli.stdin.write(JSON.stringify(frame) + '\n');
+  let id, completed = false, failed = false;
+  const lines = require('readline').createInterface({ input: cli.stdout });
+  cli.stdin.on('error', () => { failed = true; });
+  lines.on('line', line => {
+    let e;
+    try { e = JSON.parse(line); } catch { return; }
+    if (e.error || (e.method && e.id != null)) {
+      failed = true;
+      cli.stdin.end();
+    } else if (e.id === 1) {
+      send({ method: 'initialized' });
+      send({ id: 2, method: 'thread/start', params: {
+        cwd, model: pc.model.id, sandbox: 'read-only', approvalPolicy: 'never', threadSource: 'user',
+      } });
+    } else if (e.id === 2) {
+      const t = e.result?.thread;
+      if (!t?.id || t.cwd !== cwd) { failed = true; cli.stdin.end(); return; }
+      id = t.id;
+      pc.adopt(cwd, t);
+      pc.cold.add(id);
+      send({ id: 3, method: 'turn/start', params: { threadId: id,
+        input: [{ type: 'text', text: seed, text_elements: [] }] } });
+    } else if (e.method === 'turn/completed' && e.params?.threadId === id) {
+      completed = e.params.turn?.status === 'completed';
+      cli.stdin.end();
+    }
+  });
+  const timer = setInterval(() => report(pc.ai, '4b', 'waiting'), 30000);
+  let status;
+  try {
+    send({ id: 1, method: 'initialize', params: { clientInfo: {
+      name: 'thread-acceptance', version: '1', title: 'Thread acceptance',
+    }, capabilities: null } });
+    [status] = await once(cli, 'close');
+  } finally { clearInterval(timer); }
+  check(!failed && status === 0 && completed && id, 'EXTERNAL_CODEX');
+  const rows = await pc.listed(cwd);
+  check(rows.some(t => t.id === id), 'NATIVE_NOT_LISTED');
+  const scope = { workspace_path: cwd, thread_id: id };
+  pc.verify(scope);
+  const loaded = async () => (await rpc(pc.web, 'codexhost/sessions/loaded/list', {}))
+    .some(session => session.threadId === id);
+  check(!await loaded(), 'ALREADY_LOADED');
+  const page = await a.request('list', { workspace_path: cwd });
+  check(page.threads.find(t => t.thread_id === id)?.control === 'confirm', 'NOT_CONFIRM');
+  const v = await a.open(scope);
+  check(v.data.thread.control === 'confirm' && !v.data.active_turn_id &&
+    v.data.turns.some(t => t.items.some(i => i.type === 'user_text' && i.text === seed)), 'COLD_HISTORY');
+  check(!await loaded(), 'LOADED_ON_VIEW');
+  const pending = sendBody(scope, 'No tools. Reply only ' + uuid().slice(0, 8));
+  await a.request('send', pending, ['TAKEOVER_REQUIRED']);
+  check(!await loaded(), 'LOADED_WITHOUT_CONFIRMATION');
+  const before = await pc.call(scope, 'thread/turns/list', { limit: 5, itemsView: 'full', sortDirection: 'desc' });
+  check(!before.data.flatMap(inputs).includes(pending.text), 'UNCONFIRMED_EXECUTION');
+  await v.close();
+  const confirmed = { ...pending, confirm_takeover: true };
+  const first = await a.request('send', confirmed);
+  pc.cold.delete(id);
+  const replay = await a.request('send', confirmed);
+  check(first.thread_id === id && replay.turn_id === first.turn_id && await loaded(), 'TAKEOVER_RECEIPT');
+  await pc.end(scope, first.turn_id);
+  const all = (await pc.read(scope)).turnsPage.data.flatMap(inputs);
+  const copies = all.filter(text => text === pending.text).length;
+  report(pc.ai, '4b', 'TAKEOVER_REQUIRED', { loadedOnView: false, copies });
+  check(copies === 1 && all.length === 2 && all.includes(seed), 'TAKEOVER_COUNT');
 }
 
 async function reconnect({ a, b }, pc) {
@@ -847,6 +963,53 @@ async function reconnect({ a, b }, pc) {
   report(pc.ai, 5, 'reassembled', { dropped, parts: held.length });
   await restored.close();
   await live.close();
+}
+
+async function interleaved({ a }, pc) {
+  const scope = await pc.create();
+  const view = await a.open(scope);
+  const batches = new Map();
+  a.network = f => {
+    if (f.cc_type !== 'thread_event' || f.request_id !== view.id) return a.consume(f);
+    if (!batches.has(f.seq)) batches.set(f.seq, []);
+    batches.get(f.seq).push(f);
+  };
+  const turns = [];
+  for (const label of ['A', 'B']) {
+    const text = 'No tools. Reply only ' + label + '. Ignore padding [' + '\t'.repeat(3600) + ']';
+    const id = await pc.send(scope, text);
+    const turn = await pc.end(scope, id);
+    check(inputs(turn).includes(text), 'WEB_INPUT');
+    turns.push(turn);
+  }
+  const [first, second] = await until('MULTIPART_EVENTS', () => {
+    const groups = [...batches.values()].filter(g => g.length > 1 && g.length === g[0].parts);
+    return groups.length >= 2 && groups;
+  }, 8000).catch(e => {
+    a.network = null;
+    for (const group of batches.values()) for (const frame of group) a.consume(frame);
+    report(pc.ai, '5a', 'delivery', { batches: batches.size,
+      multipart: [...batches.values()].filter(group => group.length > 1).length, gap: view.gap });
+    throw e;
+  });
+  a.network = null;
+  // Start the earlier batch, finish the later batch in reverse, then fill
+  // the hole. Both messages have the same subscription and part numbers.
+  for (const group of batches.values()) {
+    if (group === second) continue;
+    if (group !== first) {
+      for (const frame of group) a.consume(frame);
+      continue;
+    }
+    a.consume(first[0]);
+    for (const frame of second.slice().reverse()) a.consume(frame);
+    check(view.pending.has(second[0].seq) && view.next === first[0].seq, 'OUT_OF_ORDER_APPLIED');
+    for (const frame of first.slice(1)) a.consume(frame);
+  }
+  for (const turn of turns) await compare(view, turn);
+  check(!view.reopened && !view.pending.size && !view.gap, 'INTERLEAVE_LOST');
+  report(pc.ai, '5a', 'interleaved', { parts: [first.length, second.length] });
+  await view.close();
 }
 
 async function permissions({ a, b, home, child }, pc) {
@@ -928,41 +1091,109 @@ async function longReply({ a }, pc) {
   const preview = view.turn(id)?.items.find(i => i.item_id === item.id);
   check(preview?.truncated && preview.length === item.text.length && preview.text.length <= 8000 &&
     item.text.startsWith(preview.text), 'PREVIEW');
+  await verifyItem(a, scope, id, item.id, item.text);
+  await view.close();
+}
+
+async function verifyItem(a, scope, id, itemId, original) {
   let text = '', offset = 0;
   do {
-    const page = await a.request('item', { ...scope, turn_id: id, item_id: item.id, offset });
-    check(page.offset === offset && page.length === item.text.length && page.text.length, 'OFFSET');
+    const page = await a.request('item', { ...scope, turn_id: id, item_id: itemId, offset });
+    check(page.offset === offset && page.length === original.length && page.text.length, 'OFFSET');
     text += page.text;
     offset = page.next_offset;
     check(offset === null || offset === text.length, 'NEXT_OFFSET');
   } while (offset !== null);
-  check(digest(text) === digest(item.text), 'HASH_MISMATCH');
-  await view.close();
+  check(digest(text) === digest(original), 'HASH_MISMATCH');
 }
 
-// Use only our own native Web thread. Seed many large user items so a
+async function checkPackedHead(a, pc, scope, s, active) {
+  const view = await a.open(scope);
+  const parts = a.replyParts.get(view.data);
+  // Keep the original response stable while live updates and item reads race.
+  const data = JSON.parse(JSON.stringify(view.data));
+  check(parts > 1 && parts <= 32 && data.turns.length === 5, 'PACKED_HEAD');
+  check(data.active_turn_id === active, 'ACTIVE_CHANGED');
+  let shortened = 0, live = 0, liveAgent = 0;
+  for (const raw of s.turnsPage.data.slice(0, 5)) {
+    const turn = data.turns.find(t => t.turn_id === raw.id);
+    check(turn, 'LOST_TURN');
+    for (const item of raw.items) {
+      const preview = turn.items.find(i => i.item_id === item.id);
+      if (preview?.type === 'tool' && preview.truncated) {
+        const output = item.aggregatedOutput ?? item.output ?? item.result ?? item.error;
+        const original = typeof output === 'string' ? output : JSON.stringify(output, null, 2);
+        check(original && original.startsWith(preview.output) && original.length === preview.length, 'TOOL_PREVIEW');
+        await verifyItem(a, scope, raw.id, item.id, original);
+        shortened++;
+        continue;
+      }
+      if (!['userMessage', 'agentMessage'].includes(item.type)) continue;
+      const original = item.type === 'userMessage' ? inputs({ items: [item] })[0] : item.text;
+      check(preview && original.startsWith(preview.text) && preview.length === original.length, 'PACKED_PREVIEW');
+      if (raw.id === active) {
+        check(turn.status === 'running' && !preview.truncated && preview.text === original, 'LIVE_TRUNCATION');
+        live++;
+        if (item.type === 'agentMessage' && original) liveAgent++;
+      }
+      if (preview.text !== original) {
+        check(preview.truncated, 'MISSING_TRUNCATION_FLAG');
+        await verifyItem(a, scope, raw.id, item.id, original);
+        shortened++;
+      }
+    }
+  }
+  const flagged = data.turns.flatMap(turn => turn.items).filter(item => item.truncated);
+  check(flagged.length === shortened, 'UNVERIFIED_TRUNCATION');
+  report(pc.ai, '6a', active ? 'active' : 'idle', { parts, shortened, hashes: shortened, live, liveAgent });
+  check(shortened > 0 && (!active || live > 0), 'PACKING_NOT_EXERCISED');
+  if (active && data.interactions.length) {
+    const card = data.interactions.find(i => i.turn_id === active);
+    const deny = card?.actions.find(action => action.effect === 'deny');
+    check(card?.answerable && deny, 'PACKING_APPROVAL');
+    await a.request('respond', { ...scope, interaction_id: card.interaction_id, action_id: deny.id });
+  }
+  await view.close();
+  if (active) check(liveAgent > 0, 'NO_LIVE_AGENT_TEXT');
+}
+
+// Use only our own Web thread. Seed large user items so a
 // five-turn head cannot fit in 32 frames even after per-item truncation.
 async function oversized({ a }, pc) {
   const scope = await pc.create();
-  // Runs of tabs are cheap to tokenize but expand when JSON-encoded.
+  // JSON expands tabs to two bytes and vertical tabs to six. The latter
+  // lets non-steering providers exceed the limit with one input per turn.
+  const steering = pc.ai === 'codex';
+  const filler = steering ? '\t'.repeat(7500) : '\v'.repeat(7050);
   for (let i = 0; i < 5; i++) {
-    const padding = '[' + '\t'.repeat(7500) + '] No tools. Reply OK.';
+    const last = steering
+      ? 'First send a commentary message READY. Then run /bin/sleep 4 once. Finally reply OK.'
+      : 'First send a progress message READY. Then use Bash once to run touch packing-test here. If denied, reply OK. No retries.';
+    const padding = '[' + filler + '] ' + (i === 4 ? last : 'No tools. Reply OK.');
     const id = await pc.send(scope, 'Ignore padding A' + i + padding);
-    for (const prefix of ['B', 'C']) {
+    for (const prefix of steering ? ['B', 'C'] : []) {
       const current = await pc.send(scope, 'Ignore padding ' + prefix + i + padding);
       check(id === current, 'STEER_CHANGED_TURN');
+    }
+    if (i === 4) {
+      const live = await until('LARGE_ACTIVE', async () => {
+        const now = await pc.read(scope);
+        check(!steering || !now.interactions.length, 'UNEXPECTED_APPROVAL');
+        check(now.activeTurnId === id, 'EARLY_END');
+        const active = rawTurn(now, id);
+        return active && (steering ? inputs(active).length === 3 && outputs(active).some(Boolean)
+          : inputs(active).length === 1 && now.interactions.length) && now;
+      });
+      await checkPackedHead(a, pc, scope, live, id);
     }
     await pc.end(scope, id);
   }
   const s = await pc.read(scope);
   const bytes = s.turnsPage.data.slice(0, 5).flatMap(inputs)
     .reduce((n, text) => n + Buffer.byteLength(JSON.stringify(text.slice(0, 8000))), 0);
-  report(pc.ai, '6-large', 'counts', { bytes, turns: s.turnsPage.data.length });
+  report(pc.ai, '6a', 'counts', { bytes, turns: s.turnsPage.data.length });
   check(s.turnsPage.data.length >= 5 && bytes > 32 * 6500, 'INSUFFICIENT_FIXTURE');
-  const v = await a.open(scope);
-  check(v.data.turns.some(t => t.turn_id === s.turnsPage.data[0].id), 'MISSING_NEWEST_TURN');
-  check(v.data.turns.length === 5 || v.data.history_cursor, 'LOST_HISTORY');
-  await v.close();
+  await checkPackedHead(a, pc, scope, s, null);
 }
 
 async function run(ai, number, fn) {
@@ -997,10 +1228,11 @@ async function provider(root, ai, web, selected) {
       for (const n of selected) {
         if (stopping) break;
         await run(ai, n, async () => {
-          await [null, dialogue, interrupt, approvals, deduplicate, reconnect, longReply, permissions][n](pair, pc);
+          const cases = { 1: dialogue, 2: interrupt, 3: approvals, 4: deduplicate, '4a': busy,
+            '4b': takeover, 5: reconnect, '5a': interleaved, 6: longReply, '6a': oversized, 7: permissions };
+          await cases[n](pair, pc);
           pair.healthy();
         });
-        if (n === 6 && ai === 'codex') await run(ai, '6-large', () => oversized(pair, pc));
         for (const p of pair.phones) {
           p.network = null;
           for (const view of p.views.values()) await view.close();
@@ -1017,6 +1249,7 @@ async function main() {
     const flag = argv.shift(), value = argv.shift();
     if (flag === '--ai' && providers.includes(value)) ais = [value];
     else if (flag === '--case' && /^[1-9]$/.test(value)) tests = [Number(value)];
+    else if (flag === '--case' && ['4a', '4b', '5a', '6a'].includes(value)) tests = [value];
     else throw Object.assign(new Error(), { code: 'ARGUMENTS' });
   }
   const scratch = path.resolve(__dirname, '..', 'coverage');
@@ -1025,13 +1258,24 @@ async function main() {
   for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => { stopping = true; process.exitCode = 1; });
   try {
     const jobs = [];
-    const selected = tests.filter(n => n <= 7);
+    const selected = tests.filter(n => n !== 8 && n !== 9);
     if (selected.length) {
       const { web } = await discoverEndpoints();
       check(web && new URL(web.url).port !== '4398', 'NO_LOCAL_WEB');
       // Finish enumerating before our own writes can shift cursor positions.
       if (selected.includes(6)) await run('shared', 'pagination', () => paginate(root, web));
-      for (const ai of ais) jobs.push(run(ai, 'environment', () => provider(root, ai, web, selected)));
+      for (const ai of ais) {
+        const cases = selected.flatMap(n => {
+          if (n === 4) return [4, ai === 'codex' ? '4b' : '4a'];
+          if (n === 5) return [5, '5a'];
+          if (n === 6) return [6, '6a'];
+          if (n === '4a' && ai === 'codex') return [];
+          if (n === '4b' && ai !== 'codex') return [];
+          return [n];
+        });
+        if (cases.length) jobs.push(run(ai, 'environment', () => provider(root, ai, web, cases)));
+      }
+      check(jobs.length, 'NO_MATCHING_CASE');
     }
     const empty = { url: 'http://127.0.0.1:1', token: uuid() };
     if (tests.includes(8)) jobs.push(run('shared', 8, () => withPair(root, empty, offline)));
