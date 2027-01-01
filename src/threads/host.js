@@ -21,13 +21,19 @@ function translate(error, write, threadId) {
   if (error instanceof ThreadError) throw error;
   const { code, status } = error;
   if (code === -32601 || status === 404 || status === 405) fail('HOST_UNSUPPORTED');
-  if (status === 401 || status === 403) fail('HOST_UNAVAILABLE', { state: 'unreachable' });
+  if (status === 401 || status === 403 || code === -32001)
+    fail('HOST_UNAVAILABLE', { state: 'unreachable' }, false);
   if (code === -32072) fail('THREAD_BUSY');
   if (code === -32602) fail('BAD_REQUEST');
   if (code === -32078) fail(threadId && !write ? 'THREAD_NOT_FOUND' : 'UNSUPPORTED');
   if (code === -32600 && threadId && !write) fail('THREAD_NOT_FOUND');
   if (write) fail('OUTCOME_UNKNOWN');
-  if (code && ![-32090, -32093].includes(code)) fail('INTERNAL');
+  // The Web gateway can wrap even a server-side RPC failure in HTTP 400.
+  if (code === -32603) fail('INTERNAL', undefined, true);
+  if (code === -32090) fail('HOST_UNAVAILABLE', { state: 'unreachable' }, false);
+  if (status === 408 || status === 429 || status >= 500 || code === -32093 ||
+      code === 'ECONNRESET' || code === 'ETIMEDOUT') fail('HOST_UNAVAILABLE', { state: 'unreachable' });
+  if (code) fail('INTERNAL');
   fail('HOST_UNAVAILABLE', { state: 'unreachable' });
 }
 
@@ -48,8 +54,14 @@ class WebClient {
     try {
       const result = await post(this.endpoint, '/api/ch/v1/' + route, body);
       if (result === undefined) fail(write ? 'OUTCOME_UNKNOWN' : 'HOST_UNSUPPORTED');
+      if (route === 'snapshot') this.snapshotAvailable = true;
       return result;
     } catch (error) {
+      // A working snapshot endpoint can forward -32601 from native history
+      // while Codex is creating its first page. Scope this exception to the
+      // proven endpoint on this connection, never to an unsupported RPC.
+      if (route === 'snapshot' && this.snapshotAvailable && error.status === 400 && error.code === -32601)
+        fail('INTERNAL', undefined, true);
       translate(error, write, body.threadId || body.params?.threadId);
     }
   }

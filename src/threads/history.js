@@ -69,13 +69,18 @@ async function page(client, threadId, cursor) {
   return data;
 }
 
+function matchingTurn(previous, raw) {
+  const prior = previous?.known.get(raw.id);
+  return prior && (!raw.fingerprint || raw.fingerprint === prior.fingerprint) ? prior : null;
+}
+
 function projectPage(client, input, active, previous) {
   const known = new Map();
   const turns = input.data.slice(0, 5).reverse().map(raw => {
     requireValue(validId(raw.id) && client.clean(raw.id) === raw.id, 'INTERNAL');
     if (raw.unchanged) {
-      const prior = previous?.known.get(raw.id);
-      requireValue(prior && (!raw.fingerprint || raw.fingerprint === prior.fingerprint), 'INTERNAL');
+      const prior = matchingTurn(previous, raw);
+      requireValue(prior, 'INTERNAL');
       known.set(raw.id, prior);
       return prior.turn;
     }
@@ -94,6 +99,15 @@ async function metadata(client, cwd, threadId) {
   return thread;
 }
 
+async function snapshot(client, cwd, threadId, knownTurns) {
+  const raw = await client.call('snapshot', knownTurns ? { threadId, knownTurns } : { threadId });
+  verify(raw?.thread, threadId, cwd);
+  if (!raw.cursor?.epoch || !Array.isArray(raw.interactions) || !Array.isArray(raw.turnsPage?.data))
+    fail('HOST_UNSUPPORTED');
+  if (raw.cursor.epoch !== client.epoch) fail('HOST_UNAVAILABLE', { state: 'unreachable' }, false);
+  return raw;
+}
+
 async function head(client, cwd, threadId, previous) {
   const sessions = await loaded(client);
   let raw, harness;
@@ -108,10 +122,13 @@ async function head(client, cwd, threadId, previous) {
   }
   if (!raw) {
     const knownTurns = previous ? Array.from(previous.known, ([id, t]) => ({ id, fingerprint: t.fingerprint })) : [];
-    raw = await client.call('snapshot', { threadId, knownTurns });
-    verify(raw?.thread, threadId, cwd);
-    if (!raw.cursor?.epoch || !Array.isArray(raw.interactions)) fail('HOST_UNSUPPORTED');
-    if (raw.cursor.epoch !== client.epoch) fail('HOST_UNAVAILABLE', { state: 'unreachable' });
+    raw = await snapshot(client, cwd, threadId, knownTurns);
+    // Never merge a placeholder with a different revision. Fetch just the
+    // current page again, without opting into snapshot compaction.
+    if (raw.turnsPage.data.some(t => t.unchanged && !matchingTurn(previous, t))) {
+      raw = await snapshot(client, cwd, threadId);
+      requireValue(!raw.turnsPage.data.some(t => t.unchanged), 'INTERNAL');
+    }
   }
   const input = raw.turnsPage;
   requireValue(Array.isArray(input?.data), 'HOST_UNSUPPORTED');

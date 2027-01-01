@@ -1,6 +1,8 @@
 const { randomUUID } = require('crypto');
 const { read } = require('./history');
 
+const RETRY_MS = [150, 450];
+
 function same(a, b) {
   return a === b || JSON.stringify(a) === JSON.stringify(b);
 }
@@ -46,6 +48,7 @@ class WatchGroup {
     this.threadId = threadId;
     this.watches = new Set();
     this.last = 0;
+    this.failures = 0;
   }
 
   async open() {
@@ -109,9 +112,11 @@ class WatchGroup {
     if (this.stale || !this.watches.size) return;
     this.dirty = true;
     this.urgent ||= urgent;
-    if (this.reading || (this.timer && !urgent)) return;
+    // Even urgent invalidations join a pending retry without moving its deadline.
+    if (this.reading || (this.timer && (!urgent || this.failures))) return;
     clearTimeout(this.timer);
-    const delay = this.urgent ? 0 : Math.max(0, this.last + 300 - Date.now());
+    const delay = this.failures ? RETRY_MS[this.failures - 1]
+      : this.urgent ? 0 : Math.max(0, this.last + 300 - Date.now());
     this.timer = setTimeout(() => this.refresh(), delay);
   }
 
@@ -120,17 +125,24 @@ class WatchGroup {
     this.reading = true;
     this.urgent = this.dirty = false;
     const ready = [...this.watches].filter(slot => slot.state);
+    let next;
     try {
       if (!ready.length) return;
-      const next = await read(this.client, this.cwd, this.threadId, ready[0].state);
+      next = await read(this.client, this.cwd, this.threadId, ready[0].state);
       if (this.stale) return;
+      this.failures = 0;
       for (const slot of ready) {
-        if (slot.state.sequence > next.sequence) continue;
+        if (!this.watches.has(slot) || slot.state.sequence > next.sequence) continue;
         changes(slot.state.data, next.data, event => this.deliver(slot, event));
         slot.state = { data: next.data, known: next.known, sequence: next.sequence };
       }
-    } catch {
-      if (!this.stale) this.state({ type: 'reset', reason: 'snapshot_failed' });
+    } catch (error) {
+      if (this.stale || !this.watches.size) return;
+      // Only repeat reads. Once diff delivery starts, replay could duplicate an append.
+      if (!next && error.retryable && this.failures < RETRY_MS.length) {
+        this.failures++;
+        this.dirty = true;
+      } else this.state({ type: 'reset', reason: 'snapshot_failed' });
     } finally {
       this.last = Date.now();
       this.reading = false;

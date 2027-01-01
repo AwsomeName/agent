@@ -479,6 +479,174 @@ test('refresh during a slow read is serialized, and a closed watch never receive
   expect(events).toEqual([]);
 });
 
+function rejectRead(res, status, code) {
+  res.statusCode = status;
+  res.end(JSON.stringify({ error: { code } }));
+}
+
+test.each([
+  ['snapshot', 503, undefined],
+  ['snapshot', 400, -32601],
+  ['snapshot', 400, -32603],
+  ['codexhost/sessions/loaded/list', 400, -32093],
+])('a temporary %s failure (%i, %s) recovers without another notification', async (method, status, code) => {
+  await service.open(scope);
+  const success = rpc[method];
+  rpc[method] = (_, res) => {
+    rpc[method] = success;
+    rejectRead(res, status, code);
+  };
+  snap.turnsPage.data = [turn(1, [agent('finished')])];
+  changed('turn/completed');
+  await until(() => events.length);
+  expect(count(method)).toBe(3);
+  expect(events.map(x => x.event.type)).toEqual(['turn_started', 'item', 'turn_ended']);
+  expect(events[1].event.item.text).toBe('finished');
+});
+
+test('an unproven snapshot endpoint and an unsupported RPC still fail immediately', async () => {
+  const snapshot = rpc.snapshot;
+  delete rpc.snapshot;
+  await expect(service.open(scope)).rejects.toMatchObject({ code: 'HOST_UNSUPPORTED', retryable: false });
+  expect(count('snapshot')).toBe(1);
+  rpc.snapshot = snapshot;
+  await service.open(scope);
+  delete rpc['codexhost/sessions/loaded/list'];
+  changed();
+  await until(() => events.length);
+  expect(count('codexhost/sessions/loaded/list')).toBe(3);
+  expect(events.map(x => x.event)).toEqual([{ type: 'reset', reason: 'snapshot_failed' }]);
+});
+
+test('urgent changes wait for backoff and changes during recovery produce one trailing diff', async () => {
+  await service.open(scope);
+  const attempts = [];
+  rpc.snapshot = async (_, res) => {
+    attempts.push(Date.now());
+    if (attempts.length === 1) return rejectRead(res, 400, -32072);
+    if (attempts.length === 2) {
+      const copy = JSON.parse(JSON.stringify(snap));
+      snap.activeTurnId = null;
+      snap.turnsPage.data = [turn(1, [agent('hello')])];
+      changed('turn/completed');
+      await wait(30);
+      return copy;
+    }
+    return snap;
+  };
+  changed('turn/started');
+  await until(() => attempts.length);
+  snap.activeTurnId = 't1';
+  snap.turnsPage.data = [{ ...turn(1, [agent('hel')]), status: 'inProgress' }];
+  for (let i = 0; i < 10; i++) changed('turn/started');
+  await until(() => events.some(x => x.event.type === 'turn_ended'));
+  expect(attempts).toHaveLength(3);
+  expect(attempts[1] - attempts[0]).toBeGreaterThanOrEqual(100);
+  expect(events.map(x => x.event.type)).toEqual(['turn_started', 'item', 'thread', 'text_append', 'turn_ended', 'thread']);
+  expect(events[1].event.item.text).toBe('hel');
+  expect(events[3].event).toMatchObject({ offset: 3, text: 'lo' });
+});
+
+test('persistent errors back off twice and issue a single reset', async () => {
+  await service.open(scope);
+  const attempts = [];
+  rpc.snapshot = (_, res) => {
+    attempts.push(Date.now());
+    rejectRead(res, 502);
+  };
+  changed();
+  await until(() => events.length);
+  changed('turn/completed');
+  await wait(30);
+  expect(attempts).toHaveLength(3);
+  expect(attempts[2] - attempts[1]).toBeGreaterThan(attempts[1] - attempts[0]);
+  expect(events.map(x => x.event)).toEqual([{ type: 'reset', reason: 'snapshot_failed' }]);
+});
+
+test.each(['close', 'disconnect'])('%s during backoff cancels the pending read', async action => {
+  const { watch } = await service.open(scope);
+  rpc.snapshot = (_, res) => rejectRead(res, 503);
+  changed();
+  await until(() => service.groups.get('th').failures === 1);
+  if (action === 'close') watch.close();
+  else for (const stream of streams) stream.end();
+  await wait(200);
+  expect(count('codexhost/sessions/loaded/list')).toBe(2);
+  expect(count('snapshot')).toBe(2);
+  expect(events.map(x => x.event)).toEqual(action === 'close' ? [] : [{ type: 'host', state: 'disconnected' }]);
+});
+
+test.each(['missing', 'forbidden', 'epoch', 'workspace', 'offline'])('%s invalidates a watch without retries', async kind => {
+  await service.open(scope);
+  rpc.snapshot = (_, res) => {
+    if (kind === 'missing') return rejectRead(res, 400, -32078);
+    if (kind === 'forbidden') return rejectRead(res, 403);
+    if (kind === 'offline') return rejectRead(res, 400, -32090);
+    if (kind === 'epoch') return { ...snap, cursor: { epoch: 'other', sequence: seq } };
+    return { ...snap, thread: { ...thread, cwd: path.dirname(cwd) } };
+  };
+  changed();
+  await until(() => events.length);
+  expect(count('snapshot')).toBe(2);
+  expect(events.map(x => x.event)).toEqual([{ type: 'reset', reason: 'snapshot_failed' }]);
+});
+
+test.each(['t1', 'unknown'])('unusable placeholder %s triggers one uncompressed page read', async id => {
+  snap.turnsPage.data = [turn(1, [agent('old')])];
+  await service.open(scope);
+  rpc.snapshot = params => {
+    if ('knownTurns' in params) return { ...snap, turnsPage: { data: [{ id, fingerprint: 'other', unchanged: true }] } };
+    return snap;
+  };
+  snap.turnsPage.data = [turn(1, [agent('replacement')])];
+  changed();
+  await until(() => events.length);
+  expect(count('snapshot')).toBe(3);
+  expect(latest('snapshot')).toEqual({ threadId: 'th' });
+  expect(events.map(x => x.event)).toMatchObject([{ type: 'item', item: { text: 'replacement' } }]);
+});
+
+test('the uncompressed fallback checks the workspace again before delivering anything', async () => {
+  await service.open(scope);
+  rpc.snapshot = params => 'knownTurns' in params
+    ? { ...snap, turnsPage: { data: [{ id: 't1', unchanged: true }] } }
+    : { ...snap, thread: { ...thread, cwd: path.dirname(cwd) } };
+  snap.turnsPage.data = [turn(1, [agent('outside')])];
+  changed();
+  await until(() => events.length);
+  expect(count('snapshot')).toBe(3);
+  expect(events.map(x => x.event)).toEqual([{ type: 'reset', reason: 'snapshot_failed' }]);
+});
+
+test('a retry rechecks loaded sessions before taking another native snapshot', async () => {
+  thread.originator = 'cclink_studio';
+  await service.open(scope);
+  rpc.snapshot = (_, res) => {
+    sessions = [];
+    rejectRead(res, 503);
+  };
+  changed();
+  await until(() => events.length);
+  expect(events.map(x => x.event)).toMatchObject([{ type: 'thread', thread: { control: 'read_only' } }]);
+  expect(count('snapshot')).toBe(2);
+  expect(count('thread/turns/list')).toBe(1);
+  expect(count('thread/resume')).toBe(0);
+});
+
+test('closing one watch during the shared snapshot leaves the other watch live', async () => {
+  const first = await service.open(scope);
+  const second = await service.open(scope);
+  rpc.snapshot = () => {
+    first.watch.close();
+    return snap;
+  };
+  snap.turnsPage.data = [turn(1, [agent('ok')])];
+  changed();
+  await until(() => events.length);
+  expect(events.map(x => x.event.type)).toEqual(['turn_started', 'item', 'turn_ended']);
+  expect(events.every(x => x.watchId === second.watch.id)).toBe(true);
+});
+
 test('service validation rejects non-text input and invalid message ids before making any request', async () => {
   await expect(service.send({ ...scope, text: 'x', attachments: [{}], clientMessageId: randomUUID() }))
     .rejects.toMatchObject({ code: 'UNSUPPORTED' });

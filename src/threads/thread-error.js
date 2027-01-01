@@ -25,8 +25,8 @@ const messages = {
   INTERNAL: '读取会话时出错',
 };
 
-function fail(code, data) {
-  throw new ThreadError(code, messages[code], ['HOST_UNAVAILABLE', 'THREAD_BUSY'].includes(code), data);
+function fail(code, data, retryable = ['HOST_UNAVAILABLE', 'THREAD_BUSY'].includes(code)) {
+  throw new ThreadError(code, messages[code], retryable, data);
 }
 
 function requireValue(condition, code = 'BAD_REQUEST') {
