@@ -57,3 +57,35 @@ its `request_id` as `target_request_id`.
 
 Check the returned `ok` and `delivered` flags. Controls expire when the
 turn ends or when another CodexHost client resolves the request.
+
+## Project threads
+
+The internal `ThreadService` in `src/threads/thread-service.js` uses the
+authenticated Web channel only. It never starts the Host. The existing
+per-turn bridge still supports External HTTP. A working External listener
+alone does not enable project threads.
+
+Share one service across clients. Call `open({ workspacePath, threadId })`
+to get the latest five turns in chronological order and a watch. Listen
+for `event` with `{ watchId, event }`, call `watch.close()` when done, and
+call `service.close()` at shutdown. Watches share a Web stream. After a
+disconnect, reopen on reset. With no watches the stream expires two minutes
+after the last operation. History and full item reads go back to the Host.
+The service keeps no on-disk transcript.
+
+Workspace checks use the Agent's remote workspace policy and the real
+directory returned by the Host. Opening an unloaded native thread from
+another application reads metadata and paginated history without resuming
+it. Sending requires explicit takeover confirmation. Unloaded local Studio
+threads remain read-only. Answer approvals using the exact offered action
+ID. A successful answer only confirms delivery. Another client may have
+answered first. An interrupt targets a specific turn and does not guarantee
+that a previously launched command stopped.
+
+From a source checkout, run the fake Web tests with
+`node scripts/test-isolated.js --runTestsByPath test/thread-service.test.js`.
+The optional `node scripts/probe-codexhost-threads.js` exercises a running
+local Web service and consumes provider quota. To select one provider,
+append `codex`, `claude-code` or `antigravity`. It uses disposable projects,
+requests a test file creation to exercise denial, and archives its own
+threads. Output contains check results without prompts or replies.

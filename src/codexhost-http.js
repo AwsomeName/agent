@@ -1,6 +1,28 @@
 const http = require('http');
 const https = require('https');
 
+// Never carry upstream diagnostics across this boundary.
+function rejected(message, status, code) {
+  const error = new Error(message);
+  error.status = status;
+  if (Number.isSafeInteger(code)) error.code = code;
+  return error;
+}
+
+async function rejection(res) {
+  let code;
+  try {
+    let raw = '';
+    res.setEncoding('utf8');
+    for await (const chunk of res) {
+      raw += chunk;
+      if (raw.length > 65536) break;
+    }
+    code = JSON.parse(raw).error?.code;
+  } catch { /* Not a JSON-RPC error. */ }
+  return rejected('CodexHost rejected request', res.statusCode, code);
+}
+
 // Only local agent-to-host traffic. Do not follow redirects or return upstream
 // error bodies (which may contain prompts, credentials or private paths).
 function request(endpoint, route, body, signal) {
@@ -21,11 +43,6 @@ function request(endpoint, route, body, signal) {
         }),
       },
     }, res => {
-      if (res.statusCode !== 200) {
-        res.destroy();
-        reject(new Error('CodexHost rejected request'));
-        return;
-      }
       // Node 16 can detach the request's AbortSignal after headers arrive.
       // Keep the response (including a silent NDJSON iterator) cancellable.
       if (signal) {
@@ -33,6 +50,13 @@ function request(endpoint, route, body, signal) {
         res.once('close', () => signal.removeEventListener('abort', stopReading));
         if (signal.aborted) stopReading();
         else signal.addEventListener('abort', stopReading, { once: true });
+      }
+      if (res.statusCode !== 200) {
+        if (data === null) {
+          res.destroy();
+          reject(rejected('CodexHost rejected request', res.statusCode));
+        } else rejection(res).then(reject);
+        return;
       }
       resolve(res);
     });
@@ -53,7 +77,7 @@ async function post(endpoint, route, body, signal) {
   }
   let data;
   try { data = JSON.parse(raw); } catch { throw new Error('Malformed CodexHost response'); }
-  if (!data || data.error) throw new Error('CodexHost operation failed');
+  if (!data || data.error) throw rejected('CodexHost operation failed', 200, data?.error?.code);
   // External HTTP returns the object directly, including thread/read's own result.
   return route.startsWith('/api/ch/') ? data.result : data;
 }
@@ -95,10 +119,10 @@ async function openEvents(endpoint, signal, timeoutMs = 3000) {
     const { value } = await events.next();
     if (value?.type !== 'hello' || !value.cursor?.epoch) throw new Error('Missing CodexHost hello');
     return { events, close, epoch: value.cursor.epoch };
-  } catch {
+  } catch (error) {
     close();
     signal?.removeEventListener('abort', close);
-    throw new Error('CodexHost events unavailable');
+    throw rejected('CodexHost events unavailable', error.status, error.code);
   } finally {
     clearTimeout(timer);
   }
