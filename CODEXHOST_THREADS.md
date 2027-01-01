@@ -9,14 +9,17 @@ Look for `codexhost_threads_v1: true` in `server_meta.capabilities` or a
 successful `capability_probe_response.capability_map`. The flag describes the
 Agent protocol. The Host can still be offline. Clients without the flag should
 keep using their existing sessions. The Agent loads the thread service on
-demand. Missing service code or an unavailable Host leaves pairing, chat, file
-access and terminals usable.
+demand, including during project discovery. Missing service code or an
+unavailable Host leaves pairing, chat, file access and terminals usable.
 
 Use the existing `workspace_list_request` for projects. Permitted Host
-directories join recent projects by real path. Slow discovery can supply its
-results on a subsequent refresh. For thread operations the Agent resolves the
-directory again and the service checks thread membership. A foreign thread and
-a missing thread both produce `THREAD_NOT_FOUND`.
+directories join recent projects by real path. With paired devices the Agent
+starts one background scan at startup. A list request shares an in-flight scan
+and waits up to 150 ms for initial results. Later refreshes can use the completed
+scan. The Agent caches discovery results for 30 seconds and does not run a
+periodic retry when the Host is unavailable. For thread operations the
+Agent resolves the directory again and the service checks thread membership.
+A foreign thread and a missing thread both produce `THREAD_NOT_FOUND`.
 
 ## Frames
 
@@ -74,8 +77,21 @@ In the table, **project** means `workspace_path`, and **thread** means both
 | `thread_rename_request` | thread, `title` | Updated `thread` |
 
 Follow opaque cursors until null. Lengths and offsets count UTF-16 code units.
-For items marked `truncated` (preview limit 8,000), follow `next_offset` until
-null. Snapshots that exceed the total response budget fail as a whole.
+In open and history responses **8,000 is a maximum**. A preview may be shorter
+or empty even when the original item is under 8,000 units. Check `truncated`
+and use `thread_item_request` with the item and turn IDs. Start at zero or the
+UTF-16 length of the displayed prefix and follow `next_offset` until null.
+The item's `length` remains the full length.
+
+The Agent targets 12 parts by progressively shortening tool output, starting
+with older turns. Only the 32-part hard limit can force shorter text in
+finished turns. Running assistant text retains its original preview so live
+append offsets still match. If item metadata alone is too large, the oldest
+tools can be omitted. Affected turns have `summary_only: true`. The thread,
+active turn ID, interaction list and history cursor stay available. When a
+pending card cannot fit in full, its ID stays in the list with
+`answerable: false` and `blocked_reason: "requires_host"`. Handle it on
+the computer.
 
 ### Sending and control
 
@@ -86,14 +102,17 @@ Existing threads keep their permissions. Respect `control` values `full`,
 has checked the other client. Only text is supported. Delivery is `started`
 or `steered`. A busy AI that cannot accept steering returns `THREAD_BUSY`.
 
-Use one UUID as `client_message_id` for a logical send. Retrying the same
-content with a new request UUID and the same message UUID returns the recorded
-outcome for that device. Changing the content returns `BAD_REQUEST`. The Agent
-durably reserves the ID before submission. The owner-only receipt file holds
-digests, timestamps and outcome identifiers for at least 24 hours. At 4,096
-live records it refuses new submissions until space is available. An unconfirmed
-reservation returns `OUTCOME_UNKNOWN`. Reopen and check the user item by
-message UUID. Never retry an uncertain submission automatically.
+Use one UUID as `client_message_id` for a logical send. The Agent durably
+reserves the ID before submission and shares concurrent duplicates. Only
+successes and uncertain outcomes keep the reservation. Repeating a recorded
+send with a fresh request UUID returns the original outcome for that device.
+Changing the content of a reserved ID returns `BAD_REQUEST`. The
+`confirm_takeover` flag is excluded from the content digest. The owner-only
+receipt file holds digests, timestamps and outcome identifiers for at least
+24 hours. At 4,096 live records it refuses new submissions until space is
+available. An unconfirmed reservation returns `OUTCOME_UNKNOWN`. Reopen and
+check the user item by message UUID. Never retry an uncertain submission
+automatically.
 
 An interrupt receipt acknowledges the targeted turn. Wait for `turn_ended`.
 Commands may keep running after interruption. A response receipt acknowledges
@@ -102,9 +121,12 @@ decision. Leave requests with `answerable: false` to the computer.
 
 ## Handling errors
 
-Only offer a user-initiated retry when `retryable` is true. For a confirmed
-failure, use a new message UUID when the user changes the send, including
-when adding takeover confirmation. Keep the original UUID for receipt lookup.
+Confirmed rejections release the message UUID before the response. After
+`TAKEOVER_REQUIRED`, ask the user to confirm and resend with the same
+`client_message_id`, a fresh request UUID and `confirm_takeover: true`.
+For other retryable failures such as `THREAD_BUSY` or `HOST_UNAVAILABLE`,
+the user can retry the same message UUID once the condition clears. If
+releasing the reservation fails, the Agent returns `OUTCOME_UNKNOWN`.
 
 | Error | Client action |
 | --- | --- |
@@ -125,6 +147,9 @@ Renew every 45 seconds in the foreground and close on leaving. Each lease lasts
 A `thread_event` uses the subscription UUID as `request_id`. Its body has a
 `seq` starting at `next_seq` and an `events` array. Increment once per assembled
 message. Text appends coalesce for 300 ms and flush before other changes.
+Large batches and long appends span consecutive event messages with their
+own sequence numbers and UTF-16 offsets. An interaction update is always a
+single full replacement.
 
 - `turn_started` and `turn_ended` identify the turn and its timestamps.
 - `item` inserts or replaces a whole item by ID. Apply only the unseen suffix
@@ -142,5 +167,6 @@ rules. Push previews contain no conversation text, commands or paths.
 
 [Shared synthetic vectors](test/fixtures/codexhost-threads-v1-vectors.json)
 include plaintext frames, authenticated contexts, fixed directional keys in
-hex, base64 nonces and ciphertext, a multipart request, responses and a timed
-event sequence. Fixed keys and nonces are for tests only.
+hex, base64 nonces and ciphertext, a multipart request, compact snapshots,
+a takeover retry with the same message UUID and a timed event sequence.
+Fixed keys and nonces are for tests only.

@@ -1,6 +1,7 @@
 const crypto = require('crypto');
 const { threadPushOptions } = require('../push-options');
 const { failure, splitBody } = require('./wire');
+const { eventParts } = require('./packing');
 
 const LEASE = 120;
 
@@ -101,8 +102,13 @@ class Subscriptions {
     }
   }
 
-  async deliver(sub, body, valid, push) {
-    await sub.client.send('thread_event', sub.id, splitBody(body), valid, push);
+  async deliver(sub, events, push) {
+    const batches = eventParts(sub.seq, events);
+    sub.seq += batches.length;
+    const valid = () => this.active(sub) && !sub.failed;
+    await Promise.all(batches.map((chunks, i) => sub.client.send(
+      'thread_event', sub.id, chunks, valid, i === batches.length - 1 ? push : null
+    )));
   }
 
   emit(sub, events, push) {
@@ -112,9 +118,7 @@ class Subscriptions {
       return;
     }
     sub.queued++;
-    const body = { seq: sub.seq++, events };
-    const valid = () => this.active(sub) && !sub.failed;
-    this.deliver(sub, body, valid, push).catch(() => {
+    this.deliver(sub, events, push).catch(() => {
       if (!this.active(sub) || sub.failed) return;
       sub.failed = true;
       this.reset(sub, 'delivery_failed');
@@ -127,7 +131,7 @@ class Subscriptions {
     const attempt = () => {
       if (!this.active(sub)) return;
       const body = { seq: sub.seq++, events: [{ type: 'reset', reason }] };
-      this.deliver(sub, body, () => this.active(sub))
+      sub.client.send('thread_event', sub.id, splitBody(body), () => this.active(sub))
         .then(() => this.close(sub), () => {
           if (!this.active(sub)) return;
           sub.retry = setTimeout(attempt, 1000);

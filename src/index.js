@@ -902,6 +902,8 @@ async function main() {
     maintenanceService,
   });
 
+  appMessageRouter.prefetchThreadWorkspaces();
+
   // Route incoming messages
   const processIncomingMessage = async (from, data) => {
     const qs = bridge.getQueueStatus();

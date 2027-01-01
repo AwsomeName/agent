@@ -299,5 +299,319 @@
         ]
       }
     ]
-  }
+  },
+  "open_preview": {
+    "direction": "agent_to_app",
+    "body": {
+      "ok": true,
+      "data": {
+        "thread": {
+          "thread_id": "th1",
+          "title": "Example",
+          "ai": {
+            "id": "codex",
+            "label": "Codex"
+          },
+          "origin": "codexhost",
+          "status": "running",
+          "updated_at": 3,
+          "control": "full",
+          "control_reason": null
+        },
+        "turns": [
+          {
+            "turn_id": "t1",
+            "status": "completed",
+            "started_at": 1,
+            "ended_at": 2,
+            "summary_only": true,
+            "items": [
+              {
+                "item_id": "i1",
+                "type": "tool",
+                "tool": "command",
+                "title": "demo",
+                "status": "completed",
+                "output": "",
+                "length": 4200,
+                "truncated": true
+              },
+              {
+                "item_id": "i2",
+                "type": "agent_text",
+                "text": "",
+                "length": 2000,
+                "truncated": true
+              }
+            ]
+          },
+          {
+            "turn_id": "t2",
+            "status": "running",
+            "started_at": 3,
+            "ended_at": null,
+            "summary_only": false,
+            "items": [
+              {
+                "item_id": "i3",
+                "type": "agent_text",
+                "text": "🌎",
+                "length": 2,
+                "truncated": false
+              }
+            ]
+          }
+        ],
+        "history_cursor": "earlier",
+        "active_turn_id": "t2",
+        "interactions": [],
+        "subscription_id": "00000000-0000-4000-8000-000000000008",
+        "lease_seconds": 120,
+        "next_seq": 1
+      }
+    },
+    "frames": [
+      {
+        "plain": {
+          "cc_type": "thread_response",
+          "v": 1,
+          "request_id": "00000000-0000-4000-8000-000000000006",
+          "part": 0,
+          "parts": 1,
+          "body": "{\"ok\":true,\"data\":{\"thread\":{\"thread_id\":\"th1\",\"title\":\"Example\",\"ai\":{\"id\":\"codex\",\"label\":\"Codex\"},\"origin\":\"codexhost\",\"status\":\"running\",\"updated_at\":3,\"control\":\"full\",\"control_reason\":null},\"turns\":[{\"turn_id\":\"t1\",\"status\":\"completed\",\"started_at\":1,\"ended_at\":2,\"summary_only\":true,\"items\":[{\"item_id\":\"i1\",\"type\":\"tool\",\"tool\":\"command\",\"title\":\"demo\",\"status\":\"completed\",\"output\":\"\",\"length\":4200,\"truncated\":true},{\"item_id\":\"i2\",\"type\":\"agent_text\",\"text\":\"\",\"length\":2000,\"truncated\":true}]},{\"turn_id\":\"t2\",\"status\":\"running\",\"started_at\":3,\"ended_at\":null,\"summary_only\":false,\"items\":[{\"item_id\":\"i3\",\"type\":\"agent_text\",\"text\":\"🌎\",\"length\":2,\"truncated\":false}]}],\"history_cursor\":\"earlier\",\"active_turn_id\":\"t2\",\"interactions\":[],\"subscription_id\":\"00000000-0000-4000-8000-000000000008\",\"lease_seconds\":120,\"next_seq\":1}}"
+        },
+        "field_context": "thread_response\u001f00000000-0000-4000-8000-000000000006\u001f\u001fbody:0/1",
+        "encrypted": {
+          "cc_type": "thread_response",
+          "v": 1,
+          "request_id": "00000000-0000-4000-8000-000000000006",
+          "part": 0,
+          "parts": 1,
+          "body_e2ee": {
+            "e2ee_v": 1,
+            "key_id": "00112233445566778899aabbccddeeff",
+            "message_id": "00000000-0000-4000-8000-000000000028",
+            "nonce": "HBwcHBwcHBwcHBwc",
+            "ciphertext": "SAG4G0uVf9BXrGGqWwhHzjBKglskVuqR/SFpdOq5DwdIlQJrF6UR80nApoQBi1GcKpxEdRM9r5j9rTwx8aU3CopzmQXCQVVdyqtqK/fIjWzia6WBD7DukgBR0VkgzR+faSM+3qWvJgAvugmB9pKg7sZbcpeR0it/vF4lQfoRRR6Zohqp8iGOvXOxyYomSXkDuCkNqR3HaTMEeNKoOrTcIDFhyFtIRVHbycnb6t7Om5uPFDuJFSv9A/wnOHnAAi43JCdHJrubM2yu5WoDCjsPHghUFMpEAe9tA/Sih7FN6PylelVt5ZpbmtqOk1cEhzfNq2xduo4HaYDJoBEDSESYHToAbdEc6jOd5iXpZScc+4LwGwO1SysND7mH9NIQAKGhDG7l1jwStqDsDL+/Du3IbdXXrLF+X4vdgw6DAYQzOQnnIXGM3TLbMNp1qz1MHIKFcsKvphnFXuYnBgy0YT9e6LVQFro1h9GToVGcO/Y5VYXA0tLa5Af6DKAravRBexBwvwLFyIsxkTERPA2cGX8cUZMMxzvrxRuUom1IukqUljS2HroxmVnY8RMilqqgKvScTUMsVRrDR8CdvsLEMN7hnDwuNKCg7l+DuOU8xt+4RlH6xKFllPHR4mNgIjJ4Jyl95WWUNpv0o1IVAZgLzbep8FDDs7v9fbfg+m3VT6DWObgrDtEXqtuOywFY36aCwv+Y5MbJRyPP0/3Lvqa/keN5L8pT23iMhxe2W68dukCKBxePWB393+htaG6oKri7MO5+qiIMtzQRqjHK7MfW5ZqJFRcgvCWgr6N6YlGG6tWjnfWmY8AzaFWlOc/hYuBT0dTyCdXymigeGCRpfGH61+prSpuKFCy6b58YdstJ2xQ1ECcxj/8BPFK1L0fMk0h8I8yylNiDNNXYAqe+c9lKrueb6aKrPnGd1QHjXPHNB/4qtDPNk6F/I9qrmZDkWgDka5eoPZbUKxgIi5X7CiP2mBS5LMoYAZfTPIyhFeomfXb4cNlBTd168yMKUT+gdZebE/swBQZsOEOHjogC6Gl0VZBr42IuMMUCIvmBHPnhcDRWegxW2k1afgWqvOlFk3H1jFhcph4aw8AjaUu+w+UZC7/LDGeg+fdMaI2Q5APAUHtNrozbPg75+dKjIa3ABQ=="
+          }
+        }
+      }
+    ]
+  },
+  "history_preview": {
+    "direction": "agent_to_app",
+    "body": {
+      "ok": true,
+      "data": {
+        "turns": [
+          {
+            "turn_id": "t1",
+            "status": "completed",
+            "started_at": 1,
+            "ended_at": 2,
+            "summary_only": true,
+            "items": [
+              {
+                "item_id": "i1",
+                "type": "tool",
+                "tool": "command",
+                "title": "demo",
+                "status": "completed",
+                "output": "",
+                "length": 4200,
+                "truncated": true
+              },
+              {
+                "item_id": "i2",
+                "type": "agent_text",
+                "text": "",
+                "length": 2000,
+                "truncated": true
+              }
+            ]
+          }
+        ],
+        "history_cursor": "earlier"
+      }
+    },
+    "frames": [
+      {
+        "plain": {
+          "cc_type": "thread_response",
+          "v": 1,
+          "request_id": "00000000-0000-4000-8000-000000000007",
+          "part": 0,
+          "parts": 1,
+          "body": "{\"ok\":true,\"data\":{\"turns\":[{\"turn_id\":\"t1\",\"status\":\"completed\",\"started_at\":1,\"ended_at\":2,\"summary_only\":true,\"items\":[{\"item_id\":\"i1\",\"type\":\"tool\",\"tool\":\"command\",\"title\":\"demo\",\"status\":\"completed\",\"output\":\"\",\"length\":4200,\"truncated\":true},{\"item_id\":\"i2\",\"type\":\"agent_text\",\"text\":\"\",\"length\":2000,\"truncated\":true}]}],\"history_cursor\":\"earlier\"}}"
+        },
+        "field_context": "thread_response\u001f00000000-0000-4000-8000-000000000007\u001f\u001fbody:0/1",
+        "encrypted": {
+          "cc_type": "thread_response",
+          "v": 1,
+          "request_id": "00000000-0000-4000-8000-000000000007",
+          "part": 0,
+          "parts": 1,
+          "body_e2ee": {
+            "e2ee_v": 1,
+            "key_id": "00112233445566778899aabbccddeeff",
+            "message_id": "00000000-0000-4000-8000-000000000029",
+            "nonce": "HR0dHR0dHR0dHR0d",
+            "ciphertext": "3bY6PHmTlnwM40b1XnX8f62TirpvSBZ8Ohqdb8tIPtHp3BSU0oYXcyqiUgU2M7B5Y+1KY5gTc1jASfzLRvfJ0fhNwGitdYOr3R8s0VRffu/Z2RG0SYQDjL0Di+How8nbxEyfKdFHAOoxQBJuxbYRdrsRzEnfE8/3ZMhy78bZhOz0Rah0RCzBKcRLcewzcZVFmRXI/8oO7y7OJRRCi5+kjTIxBxfRWpGihBRIIoj3557SSClLxSgqlAHKdHACNDWtAutXcHGkirVppOIiTefSFuPqYrBKUSsYr7S//oJ6YbKKw811zK9VfAhjJyXxkdMkVB4yQC7fVL0qkFgJeRUhrESwICH3xBbA8A7RUqHD1T4h3v9/RREvcy6GowRVrvv0+ufU7OPE40evaLyBzIZqt/z3tAmZD34Kmnerp4RQb3hMwctO4KIKW1Oy0LLSwRd77FPDuLWQpGJcercgRmRGFBFMTT3VVF2pnvc7cTclkz8W2p6JPKs="
+          }
+        }
+      }
+    ]
+  },
+  "takeover": [
+    {
+      "direction": "app_to_agent",
+      "body": {
+        "workspace_path": "/work/demo",
+        "thread_id": "th1",
+        "client_message_id": "00000000-0000-4000-8000-000000000011",
+        "text": "Continue",
+        "confirm_takeover": false
+      },
+      "frames": [
+        {
+          "plain": {
+            "cc_type": "thread_send_request",
+            "v": 1,
+            "request_id": "00000000-0000-4000-8000-000000000009",
+            "part": 0,
+            "parts": 1,
+            "body": "{\"workspace_path\":\"/work/demo\",\"thread_id\":\"th1\",\"client_message_id\":\"00000000-0000-4000-8000-000000000011\",\"text\":\"Continue\",\"confirm_takeover\":false}"
+          },
+          "field_context": "thread_send_request\u001f00000000-0000-4000-8000-000000000009\u001f\u001fbody:0/1",
+          "encrypted": {
+            "cc_type": "thread_send_request",
+            "v": 1,
+            "request_id": "00000000-0000-4000-8000-000000000009",
+            "part": 0,
+            "parts": 1,
+            "body_e2ee": {
+              "e2ee_v": 1,
+              "key_id": "00112233445566778899aabbccddeeff",
+              "message_id": "00000000-0000-4000-8000-000000000030",
+              "nonce": "Hh4eHh4eHh4eHh4e",
+              "ciphertext": "vxTVpF6T6BE4GGNeRNJRwJJDk2GV7UxjmPjfCkrWKeFsSh2psEKqohUuJMQ5FvR16gdvrN480otqBqx5z4lc0nXzEllNJOsEH/o6iitoEa4jRg9jDRRe5fhyz0459pbTEFc6J67uRxlnW2vL29af+dU8uXtKE8w2PQyDYD2s6PkyE8rycabasT7oahQOTJc9K0g/1sdkCWi0IsZxKbUHfpvLPmUjDXI="
+            }
+          }
+        }
+      ]
+    },
+    {
+      "direction": "agent_to_app",
+      "body": {
+        "ok": false,
+        "error": {
+          "code": "TAKEOVER_REQUIRED",
+          "retryable": false,
+          "message": "Confirm takeover before sending"
+        }
+      },
+      "frames": [
+        {
+          "plain": {
+            "cc_type": "thread_response",
+            "v": 1,
+            "request_id": "00000000-0000-4000-8000-000000000009",
+            "part": 0,
+            "parts": 1,
+            "body": "{\"ok\":false,\"error\":{\"code\":\"TAKEOVER_REQUIRED\",\"retryable\":false,\"message\":\"Confirm takeover before sending\"}}"
+          },
+          "field_context": "thread_response\u001f00000000-0000-4000-8000-000000000009\u001f\u001fbody:0/1",
+          "encrypted": {
+            "cc_type": "thread_response",
+            "v": 1,
+            "request_id": "00000000-0000-4000-8000-000000000009",
+            "part": 0,
+            "parts": 1,
+            "body_e2ee": {
+              "e2ee_v": 1,
+              "key_id": "00112233445566778899aabbccddeeff",
+              "message_id": "00000000-0000-4000-8000-000000000031",
+              "nonce": "Hx8fHx8fHx8fHx8f",
+              "ciphertext": "r3wXFgZ/HOQfij55zoiMEN3Q37Qd2YZLQgIs4FgR++xGaT4C1inMMLhJ1xrHa7vruOeLg4U70/ld+nCstQyzsGYSxn6Yfpb8qsj3f8rV7X4Ah6im8Bk9N+J+/K2UEu98vgtZjnw8k6UO1Tuy9Tl0bVHOYgCqcmVhHzO6hqXCHw=="
+            }
+          }
+        }
+      ]
+    },
+    {
+      "direction": "app_to_agent",
+      "body": {
+        "workspace_path": "/work/demo",
+        "thread_id": "th1",
+        "client_message_id": "00000000-0000-4000-8000-000000000011",
+        "text": "Continue",
+        "confirm_takeover": true
+      },
+      "frames": [
+        {
+          "plain": {
+            "cc_type": "thread_send_request",
+            "v": 1,
+            "request_id": "00000000-0000-4000-8000-000000000010",
+            "part": 0,
+            "parts": 1,
+            "body": "{\"workspace_path\":\"/work/demo\",\"thread_id\":\"th1\",\"client_message_id\":\"00000000-0000-4000-8000-000000000011\",\"text\":\"Continue\",\"confirm_takeover\":true}"
+          },
+          "field_context": "thread_send_request\u001f00000000-0000-4000-8000-000000000010\u001f\u001fbody:0/1",
+          "encrypted": {
+            "cc_type": "thread_send_request",
+            "v": 1,
+            "request_id": "00000000-0000-4000-8000-000000000010",
+            "part": 0,
+            "parts": 1,
+            "body_e2ee": {
+              "e2ee_v": 1,
+              "key_id": "00112233445566778899aabbccddeeff",
+              "message_id": "00000000-0000-4000-8000-000000000032",
+              "nonce": "ICAgICAgICAgICAg",
+              "ciphertext": "u6km3mWB7tOGmkvPmUxZkzNTM7ZhuOUVqxEwm81lERBqhVJis3BcGkBXK2QWIbN2k6Iq6dOuMjV3AMU7y4Bx+bLYeWt2IR9ylJZC0oUfUtKaFKW042yO27XVuDtCbAV4UvoxW00rruMYozcJ+CML1jpkCYnwP0PeTSn51s/8wtuF9nYwahm0Ej8PYCd0HL7+QBaCRqfIrR/NRpTrhTO9wozZmeH7Pw=="
+            }
+          }
+        }
+      ]
+    },
+    {
+      "direction": "agent_to_app",
+      "body": {
+        "ok": true,
+        "data": {
+          "thread_id": "th1",
+          "turn_id": "t3",
+          "delivery": "started"
+        }
+      },
+      "frames": [
+        {
+          "plain": {
+            "cc_type": "thread_response",
+            "v": 1,
+            "request_id": "00000000-0000-4000-8000-000000000010",
+            "part": 0,
+            "parts": 1,
+            "body": "{\"ok\":true,\"data\":{\"thread_id\":\"th1\",\"turn_id\":\"t3\",\"delivery\":\"started\"}}"
+          },
+          "field_context": "thread_response\u001f00000000-0000-4000-8000-000000000010\u001f\u001fbody:0/1",
+          "encrypted": {
+            "cc_type": "thread_response",
+            "v": 1,
+            "request_id": "00000000-0000-4000-8000-000000000010",
+            "part": 0,
+            "parts": 1,
+            "body_e2ee": {
+              "e2ee_v": 1,
+              "key_id": "00112233445566778899aabbccddeeff",
+              "message_id": "00000000-0000-4000-8000-000000000033",
+              "nonce": "ISEhISEhISEhISEh",
+              "ciphertext": "QUOHhunIVIQVb7l7vKKXHIo9XqAfVkVXSDycDyxJkeG5kOESXb7u3Fd1SySfT12u1yJ+EU0sN3PsB56LLceuw5UnH9wgZcDLZ9esistKArJPyNryqQu+5qlR"
+            }
+          }
+        }
+      ]
+    }
+  ]
 }

@@ -58,7 +58,6 @@ async function argumentsFor(op, body, options) {
     if (body.cursor != null) string(body.cursor);
     return { ...args, cursor: body.cursor, limit };
   }
-  if (op === 'send') return { ...args, ...sendArgs(body) };
   args.threadId = string(body.thread_id);
   if (op === 'interrupt' || op === 'item') args.turnId = string(body.turn_id);
   if (op === 'history') args.cursor = string(body.cursor);
@@ -85,4 +84,4 @@ async function argumentsFor(op, body, options) {
   return args;
 }
 
-module.exports = { argumentsFor, string, workspace };
+module.exports = { argumentsFor, sendArgs, string, workspace };

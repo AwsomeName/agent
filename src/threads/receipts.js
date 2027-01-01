@@ -8,6 +8,10 @@ const DAY = 86400000;
 const LIMIT = 4096;
 const digest = value => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
+function contentHash({ confirmTakeover, ...content }) {
+  return digest(content);
+}
+
 function commit(file, records) {
   const tmp = file + '.' + crypto.randomUUID();
   try {
@@ -28,7 +32,7 @@ function commit(file, records) {
 
 // This job receives only digests, timestamps and result identifiers. A worker
 // restart between reserve and settle leaves a durable unknown outcome.
-function transact({ stateDir, now, key, hash, outcome }) {
+function transact({ stateDir, now, key, hash, legacyHashes = [], outcome, release }) {
   const dir = path.join(stateDir, 'thread-receipts');
   const file = path.join(dir, 'receipts.json');
   if (!key && !fs.existsSync(file)) return null;
@@ -42,15 +46,21 @@ function transact({ stateDir, now, key, hash, outcome }) {
     }
     const live = records.filter(row => {
       if (!row.key || !row.hash || !Number.isFinite(row.at)) throw failure('INTERNAL');
-      return row.at > now - DAY;
+      // Earlier builds also cached confirmed rejections. They never consumed the ID.
+      const error = row.outcome?.error;
+      return row.at > now - DAY && !(known(error) && error.code !== 'OUTCOME_UNKNOWN');
     });
     const existing = key && live.find(row => row.key === key);
-    if (existing && existing.hash !== hash) return { error: { code: 'BAD_REQUEST' } };
-    if (outcome) {
-      if (!existing || existing.outcome) throw failure('OUTCOME_UNKNOWN');
-      existing.outcome = outcome;
-      existing.at = now;
+    if (release || outcome) {
+      if (!existing || existing.outcome || existing.hash !== hash) throw failure('OUTCOME_UNKNOWN');
+      if (release) {
+        live.splice(live.indexOf(existing), 1);
+      } else {
+        existing.outcome = outcome;
+        existing.at = now;
+      }
     } else if (existing) {
+      if (existing.hash !== hash && !legacyHashes.includes(existing.hash)) return { error: { code: 'BAD_REQUEST' } };
       return existing.outcome || { error: { code: 'OUTCOME_UNKNOWN' } };
     } else if (key) {
       if (live.length >= LIMIT) return { error: { code: 'INTERNAL', retryable: true } };
@@ -75,32 +85,43 @@ class Receipts {
     }
   }
 
-  send(client, args, submit) {
+  // Share the operation before any asynchronous path checks. A fast rejection
+  // could otherwise release the reservation while a duplicate is still resolving.
+  send(client, args, resolveWorkspace, submit) {
     const key = digest([client, args.clientMessageId]);
-    const hash = digest(args);
+    const hash = contentHash(args);
     const current = this.pending.get(key);
     if (current) {
       if (current.hash !== hash) throw failure('BAD_REQUEST');
       return current.promise;
     }
-    const promise = this.execute(key, hash, submit).finally(() => this.pending.delete(key));
+    const promise = resolveWorkspace()
+      .then(workspacePath => this.execute(key, { ...args, workspacePath }, submit))
+      .finally(() => this.pending.delete(key));
     this.pending.set(key, { hash, promise });
     return promise;
   }
 
-  async execute(key, hash, submit) {
-    let result = await this.update({ key, hash });
+  async execute(key, args, submit) {
+    // Accept durable successes and reservations written with the old digest.
+    const legacyHashes = [false, true].map(flag => digest({ ...args, confirmTakeover: flag }));
+    const hash = contentHash(args);
+    let result = await this.update({ key, hash, legacyHashes });
     if (!result) {
       try {
-        const { thread_id, turn_id, delivery } = await submit();
+        const { thread_id, turn_id, delivery } = await submit(args);
         if (typeof thread_id !== 'string' || !thread_id || typeof turn_id !== 'string' || !turn_id
             || !['started', 'steered'].includes(delivery)) throw failure('OUTCOME_UNKNOWN');
         result = { data: { thread_id, turn_id, delivery } };
       } catch (error) {
         result = { error: errorResult(known(error) ? error : failure('OUTCOME_UNKNOWN')) };
       }
-      try { await this.update({ key, hash, outcome: result }); }
-      catch { throw failure('OUTCOME_UNKNOWN'); }
+      const release = result.error && result.error.code !== 'OUTCOME_UNKNOWN';
+      try {
+        await this.update(release ? { key, hash, release: true } : { key, hash, outcome: result });
+      } catch {
+        throw failure('OUTCOME_UNKNOWN');
+      }
     }
     if (result.error) throw result.error;
     return result.data;

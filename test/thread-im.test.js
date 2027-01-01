@@ -76,7 +76,8 @@ afterEach(async () => {
 });
 
 test('shared vectors reproduce each field context, nonce and ciphertext', () => {
-  for (const vector of [vectors.list, vectors.multipart, vectors.response, vectors.error, ...vectors.merged.output]) {
+  for (const vector of [vectors.list, vectors.multipart, vectors.response, vectors.error,
+    vectors.open_preview, vectors.history_preview, ...vectors.takeover, ...vectors.merged.output]) {
     const inbound = vector.direction === 'app_to_agent';
     expect(splitBody(vector.body)).toEqual(vector.frames.map(f => f.plain.body));
     for (const { plain, encrypted, field_context } of vector.frames) {
@@ -197,4 +198,35 @@ test('successful probe and meta retain the flag through diagnostic compaction', 
   expect(frames[1].capability_map.codexhost_threads_v1).toBe(true);
   expect(frames[1].capability_probe_complete).toBe(true);
   for (const f of frames) expect(Buffer.byteLength(JSON.stringify(f))).toBeLessThanOrEqual(11264);
+});
+
+test('encrypted open keeps the live prefix intact and trimmed tool text is recoverable by item ID', async () => {
+  const base = { workspace_path: root, thread_id: 'thread' };
+  const output = '"🌎\\'.repeat(2000);
+  const live = '新'.repeat(8000);
+  const items = Array.from({ length: 32 }, (_, i) => ({
+    item_id: 'tool-' + i, type: 'tool', output, length: output.length, truncated: false,
+  }));
+  service.open = async () => ({
+    thread: { thread_id: base.thread_id }, history_cursor: 'more', active_turn_id: 'live', interactions: [],
+    turns: [{ turn_id: 'past', status: 'completed', items },
+      { turn_id: 'live', status: 'running', items: [{ type: 'agent_text', item_id: 'a', text: live }] }],
+    watch: { id: 'w', close() {} },
+  });
+  service.item = async ({ turnId, itemId, offset }) => {
+    expect(turnId).toBe('past');
+    expect(itemId).toBe('tool-0');
+    return { text: output.slice(offset), length: output.length, offset, next_offset: null };
+  };
+  await incoming(encrypt(request('open', base)));
+  expect(frames.length).toBeLessThanOrEqual(12);
+  const snapshot = JSON.parse(frames.map(decrypt).join('')).data;
+  expect(snapshot.turns[1].items[0].text).toBe(live);
+  const preview = snapshot.turns[0].items[0];
+  expect(preview).toMatchObject({ length: output.length, truncated: true });
+  frames.length = 0;
+  await incoming(encrypt(request('item', {
+    ...base, turn_id: 'past', item_id: preview.item_id, offset: preview.output.length,
+  })));
+  expect(preview.output + JSON.parse(frames.map(decrypt).join('')).data.text).toBe(output);
 });
