@@ -7,6 +7,7 @@ const { probeSkill } = require('./skill-probe');
 const { discoverRuntimeDescriptors } = require('./runtimes');
 
 const handlers = {
+  thread_receipts: payload => require('./threads/receipts').transact(payload),
   npm_check_update: runNpmUpdateCheck,
   npm_upgrade: runNpmUpgrade,
   skill_inventory: payload => collectSkillInventory(payload),

@@ -89,3 +89,5 @@ local Web service and consumes provider quota. To select one provider,
 append `codex`, `claude-code` or `antigravity`. It uses disposable projects,
 requests a test file creation to exercise denial, and archives its own
 threads. Output contains check results without prompts or replies.
+
+See [Shared CodexHost threads v1](CODEXHOST_THREADS.md) for paired-device project browsing, subscriptions and turn control.

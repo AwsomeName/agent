@@ -11,6 +11,7 @@ const {
   sendAgentPresence,
   claimE2EEKey,
 } = require('./config');
+const { isThreadRequest } = require('./agent-message-catalog');
 const { IMClient } = require('./im-client');
 const { E2EETransport } = require('./e2ee-transport');
 const { getDefaultE2EEKeyStore } = require('./e2ee-key-store');
@@ -68,6 +69,7 @@ const hostEnvResult = isDaemon ? applyHostDefaultEnv(process.env) : null;
 
 // Setup log file for daemon mode (with daily rotation)
 let logStream = null;
+let appMessageRouter = null;
 let workspacePtyManager = null;
 let fileMutationService = null;
 let markdownFileService = null;
@@ -393,6 +395,7 @@ async function shutdown(signal) {
   if (presenceHeartbeatTimer) clearInterval(presenceHeartbeatTimer);
   if (pairingReloadTimer) clearInterval(pairingReloadTimer);
   if (eventLoopMonitor) eventLoopMonitor.stop();
+  await appMessageRouter?.shutdown();
   if (utilityWorkerSupervisor) utilityWorkerSupervisor.close();
   if (bridge) await bridge.killAll();
   if (termBridge) await termBridge.killAll();
@@ -845,7 +848,8 @@ async function main() {
     getVersion,
     workerSupervisor: utilityWorkerSupervisor,
   });
-  const appMessageRouter = createAgentMessageRouter({
+  appMessageRouter = createAgentMessageRouter({
+    workerSupervisor: utilityWorkerSupervisor,
     imClient,
     subscriptionProbe: require('./subscription-probe').probeSubscriptions,
     bridge,
@@ -1040,13 +1044,17 @@ async function main() {
     requestLifecycle.mark('dispatch_started');
     await appMessageRouter.handle(from, data, { traceID });
   };
-  const handleIncomingMessage = (from, data) => requestLifecycle.runInbound(
-    { from, data },
-    () => trace.startTrace(
-      data && (data.trace_id || data.traceId || data.request_id),
-      () => processIncomingMessage(from, data)
-    )
-  );
+  const handleIncomingMessage = (from, data) => {
+    // Thread v1 has its own version, multipart replay guard and pairing checks.
+    if (isThreadRequest(data.cc_type)) return appMessageRouter.handle(from, data);
+    return requestLifecycle.runInbound(
+      { from, data },
+      () => trace.startTrace(
+        data && (data.trace_id || data.traceId || data.request_id),
+        () => processIncomingMessage(from, data)
+      )
+    );
+  };
   imClient.onMessage(handleIncomingMessage);
   await imClient.startMessageDelivery();
 

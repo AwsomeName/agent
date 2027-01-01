@@ -32,7 +32,25 @@ function streamEndPushOptions(payload = {}, sessionID = '', accountRoute = '') {
   };
 }
 
+// The IM provider selects background recipients through offlinePushInfo.
+function threadPushOptions(event, accountRoute) {
+  if (event.type === 'turn_ended') {
+    return streamEndPushOptions({
+      final_state: event.status === 'interrupted' ? 'cancelled' : event.status,
+      exit_code: event.status === 'failed' ? 1 : 0,
+    }, '', accountRoute);
+  }
+  if (event.type !== 'interactions' || !event.interactions?.length) return null;
+  return {
+    title: 'Agent',
+    desc: '有待处理的请求',
+    ext: JSON.stringify({ push_type: 'tool_confirm', account_route: accountRoute }),
+    ignoreBadge: true,
+  };
+}
+
 module.exports = {
+  threadPushOptions,
   compactPushText,
   isCancelledStreamEnd,
   streamEndPushOptions,
