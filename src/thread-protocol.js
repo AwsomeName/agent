@@ -1,8 +1,9 @@
 const os = require('os');
 const path = require('path');
 const { Requests, errorBody, failure, splitBody, UUID } = require('./threads/wire');
+const { snapshotParts } = require('./threads/packing');
 const { Receipts } = require('./threads/receipts');
-const { argumentsFor, string, workspace } = require('./threads/requests');
+const { argumentsFor, sendArgs, string, workspace } = require('./threads/requests');
 const { Subscriptions } = require('./threads/subscriptions');
 
 function createService(options) {
@@ -18,6 +19,7 @@ class ThreadProtocol {
     this.options = workspaceDiscoveryOptions;
     this.serviceFactory = serviceFactory || (service ? () => service : createService);
     this.clients = new Map();
+    this.refreshAfter = 0;
     this.subscriptions = new Subscriptions(now);
     this.receipts = new Receipts(this.options.stateDir || path.join(os.homedir(), '.chatcc'), worker, now);
     this.transport = this.im.bindThreadProtocol?.(this);
@@ -36,26 +38,39 @@ class ThreadProtocol {
     return this.service;
   }
 
-  // Start discovery alongside the old list. Slow results become available
-  // on the next refresh without blocking unrelated project discovery.
+  prefetchWorkspaces() {
+    if (!this.paired.size) return;
+    setImmediate(() => {
+      if (!this.closed && this.paired.size) this.refreshWorkspaces();
+    });
+  }
+
+  refreshWorkspaces() {
+    if (this.closed || this.refresh || this.now() < this.refreshAfter) return this.refresh;
+    this.refresh = Promise.resolve().then(async () => {
+      const service = this.getService();
+      if (service.hostState && await service.hostState() !== 'connected') return [];
+      if (this.closed || !this.paired.size) return [];
+      return service.workspaces();
+    }).then(rows => {
+      this.recent = Array.isArray(rows) ? rows : [];
+    }).catch(() => {
+      this.recent = [];
+    }).finally(() => {
+      // Only a later explicit request can refresh the cache. No retry timer.
+      this.refreshAfter = this.now() + 30000;
+      this.refresh = null;
+    });
+    return this.refresh;
+  }
+
   async workspaces() {
     if (this.closed) return [];
-    if (!this.refresh) {
-      let service;
-      try { service = this.getService(); } catch { return []; }
-      this.refresh = Promise.resolve().then(() => service.workspaces())
-        .then(rows => { this.recent = Array.isArray(rows) ? rows : []; })
-        .catch(() => { this.recent = []; })
-        .finally(() => { this.refresh = null; });
-      const connected = Promise.resolve().then(() => service.hostState?.())
-        .then(state => state === 'connected', () => false);
-      const ready = await Promise.race([connected, new Promise(resolve => setImmediate(resolve, false))]);
-      if (ready && this.refresh) {
-        // Bound only the contribution to this page, never cancel Host work.
-        let timer;
-        await Promise.race([this.refresh, new Promise(resolve => { timer = setTimeout(resolve, 150); })]);
-        clearTimeout(timer);
-      }
+    const refresh = this.refreshWorkspaces();
+    if (refresh && !this.recent?.length) {
+      let timer;
+      await Promise.race([refresh, new Promise(resolve => { timer = setTimeout(resolve, 150); })]);
+      clearTimeout(timer);
     }
     const rows = [];
     for (const entry of this.recent || []) {
@@ -130,8 +145,9 @@ class ThreadProtocol {
       const result = await this.execute(client, op, body);
       sub = result.sub;
 
-      // Reject an oversized snapshot before transmitting any of its parts.
-      chunks = splitBody({ ok: true, data: result.data });
+      chunks = op === 'open' || op === 'history'
+        ? snapshotParts(result.data)
+        : splitBody({ ok: true, data: result.data });
     } catch (error) {
       client.requests.finish(id);
       if (sub) this.subscriptions.close(sub);
@@ -150,16 +166,20 @@ class ThreadProtocol {
       const sub = client.subscriptions.get(string(body.subscription_id));
       return { data: this.subscriptions[op](sub) };
     }
-    const args = await argumentsFor(op, body, this.options);
-    if (!client.valid()) throw failure('WORKSPACE_DENIED');
-    // A previous outcome remains authoritative even if the Host is now offline.
     if (op === 'send') {
-      const data = await this.receipts.send(client.id, args, () => {
+      const input = { workspacePath: string(body.workspace_path), ...sendArgs(body) };
+      const data = await this.receipts.send(client.id, input, async () => {
+        const canonical = await workspace(input.workspacePath, this.options);
+        if (!client.valid()) throw failure('WORKSPACE_DENIED');
+        return canonical;
+      }, args => {
         if (!client.valid()) throw failure('WORKSPACE_DENIED');
         return this.getService().send(args);
       });
       return { data };
     }
+    const args = await argumentsFor(op, body, this.options);
+    if (!client.valid()) throw failure('WORKSPACE_DENIED');
     const service = this.getService();
     if (op === 'open') return this.subscriptions.open(client, await service.open(args));
     return { data: await service[op](args) };

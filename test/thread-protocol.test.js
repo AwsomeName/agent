@@ -396,10 +396,10 @@ test('worker reserves before submit, shares concurrent results and persists only
   for (const value of [project, args.text, 'phone', 'ignore']) expect(contents).not.toContain(value);
 });
 
-test('unknown submission outcomes and typed failures never resubmit after restart', async () => {
+test('unconfirmed submissions never resubmit after restart', async () => {
   const { call } = connect();
   for (const [error, code] of [[new Error('lost reply'), 'OUTCOME_UNKNOWN'],
-    [failure('THREAD_BUSY', { active_turn_id: 'previous' }), 'THREAD_BUSY']]) {
+    [failure('OUTCOME_UNKNOWN'), 'OUTCOME_UNKNOWN']]) {
     const args = sendArgs();
     service.send.mockRejectedValueOnce(error);
     const reply = await call('send', args);
@@ -524,4 +524,286 @@ test('typed service reasons and delivery identifiers survive translation, diagno
   const args = { ...sendArgs(), confirm_takeover: true };
   expect((await call('send', args)).data.delivery).toBe('steered');
   expect(service.send.mock.calls[0][0]).toMatchObject({ confirmTakeover: true, threadId: 'th' });
+});
+
+test.each(['THREAD_BUSY', 'HOST_UNAVAILABLE', 'TAKEOVER_REQUIRED', 'INTERNAL'])(
+  'confirmed %s releases the ID before replying, including for retries after restart', async code => {
+    worker = new UtilityWorkerSupervisor();
+    const args = sendArgs();
+    service.send.mockRejectedValueOnce(failure(code, { active_turn_id: 't' }));
+    const first = await connect({ workerSupervisor: worker }).call('send', args);
+    expect(first.error.code).toBe(code);
+    expect(JSON.parse(fs.readFileSync(receiptPath()))).toHaveLength(0);
+    const retry = { ...args, confirm_takeover: code === 'TAKEOVER_REQUIRED' };
+    const next = connect({ workerSupervisor: worker });
+    expect((await next.call('send', retry)).data).toEqual(sent);
+    expect(service.send.mock.calls[1][0].confirmTakeover).toBe(retry.confirm_takeover);
+    expect((await next.call('send', { ...args, confirm_takeover: !retry.confirm_takeover })).data).toEqual(sent);
+    expect(service.send).toHaveBeenCalledTimes(2);
+  }
+);
+
+test('a failed release leaves an uncertain reservation', async () => {
+  const fakeWorker = { run: async (_, job) => {
+    if (job.release) throw new Error('write failed');
+    return transact(job);
+  } };
+  const args = sendArgs();
+  service.send.mockRejectedValueOnce(failure('THREAD_BUSY'));
+  const first = await connect({ workerSupervisor: fakeWorker }).call('send', args);
+  expect(first.error.code).toBe('OUTCOME_UNKNOWN');
+  expect((await connect().call('send', args)).error.code).toBe('OUTCOME_UNKNOWN');
+  expect(service.send).toHaveBeenCalledTimes(1);
+});
+
+test('older digests protect successes and unresolved sends while old rejection records are released', async () => {
+  const digest = value => require('crypto').createHash('sha256').update(JSON.stringify(value)).digest('hex');
+  const args = sendArgs();
+  const key = digest(['phone', args.client_message_id]);
+  const hash = digest({ workspacePath: project, threadId: 'th', clientMessageId: args.client_message_id,
+    text: args.text, confirmTakeover: false });
+  const confirmed = { ...args, confirm_takeover: true };
+  transact({ stateDir: root, now: Date.now(), key, hash });
+  expect((await connect().call('send', confirmed)).error.code).toBe('OUTCOME_UNKNOWN');
+  const write = outcome => fs.writeFileSync(receiptPath(), JSON.stringify([{ key, hash, at: Date.now(), outcome }]));
+  write({ data: sent });
+  expect((await connect().call('send', confirmed)).data).toEqual(sent);
+  expect(service.send).not.toHaveBeenCalled();
+  write({ error: { code: 'TAKEOVER_REQUIRED' } });
+  expect((await connect().call('send', confirmed)).data).toEqual(sent);
+  expect(service.send).toHaveBeenCalledTimes(1);
+});
+
+test('paired startup prefetch runs once off the startup path and shares the first discovery', async () => {
+  const block = gate();
+  service.hostState = jest.fn(async () => 'connected');
+  service.workspaces.mockImplementationOnce(block.pause);
+  const { router, frames, receive } = connect();
+  router.prefetchThreadWorkspaces();
+  expect(service.hostState).not.toHaveBeenCalled();
+  await block.started;
+  const waiting = receive({ cc_type: 'workspace_list_request' });
+  block.release([{ path: project, updated_at: 7 }]);
+  await waiting;
+  expect(frames[0].payload.workspaces[0].path).toBe(project);
+  expect(service.workspaces).toHaveBeenCalledTimes(1);
+});
+
+test('no unpaired startup scan or automatic retries when Host is down', async () => {
+  paired.clear();
+  const { router, receive } = connect();
+  service.hostState = jest.fn(async () => 'not_running');
+  router.prefetchThreadWorkspaces();
+  await tick();
+  expect(service.hostState).not.toHaveBeenCalled();
+  paired.add('phone');
+  router.prefetchThreadWorkspaces();
+  await tick();
+  await receive({ cc_type: 'workspace_list_request' });
+  await receive({ cc_type: 'workspace_list_request' });
+  expect(service.hostState).toHaveBeenCalledTimes(1);
+  expect(service.workspaces).not.toHaveBeenCalled();
+});
+
+test('a still-running prefetch never holds a page beyond 150 ms and warms the next page', async () => {
+  jest.useFakeTimers();
+  const block = gate();
+  service.workspaces.mockImplementationOnce(block.pause);
+  const { router, frames, receive } = connect();
+  router.prefetchThreadWorkspaces();
+  jest.advanceTimersByTime(0);
+  await block.started;
+  const waiting = receive({ cc_type: 'workspace_list_request' });
+  await jest.advanceTimersByTimeAsync(150);
+  await waiting;
+  expect(frames[0].payload.workspaces).toEqual([]);
+  block.release([{ path: project, updated_at: 7 }]);
+  await tick();
+  await receive({ cc_type: 'workspace_list_request' });
+  expect(frames[1].payload.workspaces[0].path).toBe(project);
+  expect(service.workspaces).toHaveBeenCalledTimes(1);
+});
+
+function tool(i, output = '') {
+  return { type: 'tool', item_id: String(i), title: 'command', status: 'completed', tool: 'command',
+    output, truncated: false, length: output.length };
+}
+
+function textItem(id, text) {
+  return { type: 'agent_text', item_id: id, text, truncated: false, length: text.length };
+}
+
+function supplySnapshot(data) {
+  const open = service.open.getMockImplementation();
+  service.open.mockImplementation(async args => ({ ...await open(args), ...data }));
+  service.history = async () => ({ turns: data.turns, history_cursor: data.history_cursor });
+}
+
+test.each(['open', 'history'])('%s fits a large page, retaining recoverable tool previews and cursor', async op => {
+  const { call, frames } = connect();
+  const output = '界🪴'.repeat(235);
+  const turns = Array.from({ length: 5 }, (_, i) => ({
+    turn_id: 't' + i, status: 'completed', summary_only: false,
+    items: Array.from({ length: i ? 85 : 84 }, (_, j) => tool(j, output)),
+  }));
+  const data = { turns, history_cursor: 'previous-page' };
+  supplySnapshot(data);
+  const reply = await call(op, { ...base, cursor: 'page' });
+  expect(reply.ok).toBe(true);
+  expect(frames.length).toBeLessThanOrEqual(12);
+  expect(reply.data.history_cursor).toBe(data.history_cursor);
+  const previews = reply.data.turns.flatMap(t => t.items);
+  expect(previews).toHaveLength(424);
+  expect(previews.every(item => item.length === output.length && item.truncated && output.startsWith(item.output))).toBe(true);
+  expect(turns[0].items[0].output).toEqual(output);
+  expect(turns[0].items[0].truncated).toBe(false);
+});
+
+test('older tools shrink before newer tools, and text above the soft target stays intact', async () => {
+  const { call, frames } = connect();
+  const output = 'x'.repeat(2047) + '🌎' + 'y'.repeat(5951);
+  const turns = [0, 1].map(i => ({
+    turn_id: 't' + i, status: 'completed', items: Array.from({ length: 5 }, (_, j) => tool(j, output)),
+  }));
+  supplySnapshot({ turns });
+  const { data } = await call('open');
+  expect(data.turns[0].items[0]).toMatchObject({ output: 'x'.repeat(2047), length: 8000, truncated: true });
+  expect(data.turns[1]).toEqual(turns[1]);
+  expect(frames.length).toBeLessThanOrEqual(12);
+
+  turns[0].items = Array.from({ length: 14 }, (_, i) => textItem(String(i), 'x'.repeat(8000)));
+  const history = await call('history', { ...base, cursor: 'more' });
+  expect(history.data.turns[0]).toEqual(turns[0]);
+});
+
+test.each(['open', 'history'])('%s shortens ended text only under hard pressure and preserves active offsets', async op => {
+  const { call, frames, messages } = connect();
+  const old = Array.from({ length: 15 }, (_, i) => textItem(String(i), '界'.repeat(3999) + '🌎' + '界'.repeat(3999)));
+  const live = textItem('current', '🪴'.repeat(4000));
+  const turns = [{ turn_id: 'old', status: 'completed', items: old },
+    { turn_id: 'active', status: 'running', items: [live] }];
+  supplySnapshot({ turns, history_cursor: 'cursor', active_turn_id: 'active' });
+  const { data } = await call(op, { ...base, cursor: 'page' });
+  expect(frames.length).toBeLessThanOrEqual(32);
+  expect(data.turns[1].items[0]).toEqual(live);
+  expect(data.turns[0].items[0]).toMatchObject({ length: 8000, truncated: true });
+  expect(data.turns[0].items[0].text).toMatch(/^界+$/u);
+  expect(old[0].truncated).toBe(false);
+  if (op === 'open') {
+    service.publish({ type: 'text_append', turn_id: 'active', item_id: 'current', offset: 8000, text: '!' });
+    service.publish({ type: 'turn_ended', turn_id: 'active' });
+    await tick();
+    expect(messages(data.subscription_id)[0].events[0].offset).toBe(data.turns[1].items[0].text.length);
+  }
+});
+
+test('only the oldest tools are omitted when item metadata alone exceeds the budget', async () => {
+  const { call, frames } = connect();
+  const tools = Array.from({ length: 1800 }, (_, i) => tool(i));
+  const text = textItem('keep', 'answer');
+  supplySnapshot({ turns: [{ turn_id: 'a', status: 'completed', items: [text, ...tools] },
+    { turn_id: 'b', status: 'running', items: [text], summary_only: false }] });
+  const { data } = await call('open');
+  expect(frames.length).toBeLessThanOrEqual(32);
+  const [older, newer] = data.turns;
+  expect(older.summary_only).toBe(true);
+  expect(older.items[0].item_id).toBe('keep');
+  const kept = older.items.slice(1);
+  expect(kept.length).toBeGreaterThan(0);
+  expect(kept.length).toBeLessThan(tools.length);
+  expect(kept).toEqual(tools.slice(-kept.length));
+  expect(newer.items).toEqual([text]);
+  expect(newer.summary_only).toBe(false);
+});
+
+test('oversized interaction lists keep all IDs and disable incomplete cards in snapshots and events', async () => {
+  const { call, messages, frames } = connect();
+  const interactions = Array.from({ length: 12 }, (_, i) => ({
+    interaction_id: 'id-' + i, turn_id: 't', kind: 'approval', command: '界'.repeat(8000),
+    answerable: true, actions: [{ id: 'yes', label: 'allow', effect: 'allow_once' }],
+  }));
+  const header = { thread: { thread_id: 'th', title: 'demo' }, active_turn_id: 't', history_cursor: 'next' };
+  supplySnapshot({ ...header, interactions, turns: [] });
+  const { data } = await call('open');
+  expect(data).toMatchObject(header);
+  service.publish({ type: 'interactions', interactions });
+  await tick();
+  const events = messages(data.subscription_id);
+  expect(events).toHaveLength(1);
+  expect(events[0].events[0].type).toBe('interactions');
+  for (const cards of [data.interactions, events[0].events[0].interactions]) {
+    expect(cards.map(x => x.interaction_id)).toEqual(interactions.map(x => x.interaction_id));
+    expect(cards.some(x => !x.answerable)).toBe(true);
+    cards.forEach((card, i) => {
+      if (card.answerable) expect(card).toEqual(interactions[i]);
+      else expect(card).toMatchObject({ actions: [], blocked_reason: 'requires_host' });
+    });
+  }
+  expect(frames.every(f => f.payload.parts <= 32)).toBe(true);
+  expect(interactions.every(x => x.answerable)).toBe(true);
+});
+
+test('oversized merged text spans ordered event messages with exact UTF-16 offsets before turn end', async () => {
+  const { call, messages, frames } = connect();
+  const { data } = await call('open');
+  const text = '🪴'.repeat(35001);
+  const all = [];
+  for (const item_id of ['one', 'two']) {
+    for (let i = 0; i < 2; i++) {
+      service.publish({ type: 'text_append', turn_id: 't', item_id, offset: 3 + i * text.length, text });
+    }
+  }
+  service.publish({ type: 'turn_ended', turn_id: 't', status: 'completed' });
+  await tick();
+  const received = messages(data.subscription_id);
+  expect(received.length).toBeGreaterThan(3);
+  received.forEach((body, i) => {
+    expect(body.seq).toBe(data.next_seq + i);
+    all.push(...body.events);
+  });
+  expect(all.pop().type).toBe('turn_ended');
+  for (const id of ['one', 'two']) {
+    let merged = '';
+    while (all[0]?.item_id === id) {
+      const append = all.shift();
+      expect(append.type).toBe('text_append');
+      expect(append.offset).toBe(3 + merged.length);
+      expect(append.text).not.toMatch(/[\ud800-\udfff]/u);
+      merged += append.text;
+    }
+    expect(merged).toBe(text + text);
+  }
+  expect(all).toEqual([]);
+  expect(frames.every(f => f.payload.parts <= 32)).toBe(true);
+});
+
+test('concurrent rejected submissions share a result and a later confirmed retry can execute', async () => {
+  const { call } = connect();
+  const args = sendArgs();
+  service.send.mockRejectedValueOnce(failure('TAKEOVER_REQUIRED'));
+  const concurrent = await Promise.all([call('send', args), call('send', args)]);
+  expect(concurrent.map(r => r.error?.code)).toEqual(['TAKEOVER_REQUIRED', 'TAKEOVER_REQUIRED']);
+  expect(service.send).toHaveBeenCalledTimes(1);
+  expect((await call('send', { ...args, confirm_takeover: true })).data).toEqual(sent);
+  expect(service.send).toHaveBeenCalledTimes(2);
+});
+
+test('a single oversized item event needs no reset or reopen', async () => {
+  const { call, messages } = connect();
+  const { data } = await call('open');
+  const text = 'x'.repeat(7999) + '🌎'.repeat(60000);
+  service.publish({ type: 'item', turn_id: 'active', item: textItem('i', text) });
+  service.publish({ type: 'item', turn_id: 'active', item: tool(1, text) });
+  await tick();
+  const batches = messages(data.subscription_id);
+  const events = batches.flatMap(body => body.events);
+  expect(batches.map(b => b.seq)).toEqual(batches.map((_, i) => i + 1));
+  expect(events.pop().item).toMatchObject({ length: text.length, truncated: true, output: text.slice(0, 7999) });
+  let seen = events.shift().item.text;
+  for (const event of events) {
+    expect(event).toMatchObject({ type: 'text_append', item_id: 'i', offset: seen.length });
+    seen += event.text;
+  }
+  expect(seen).toBe(text);
+  expect(service.watches[0].close).not.toHaveBeenCalled();
 });

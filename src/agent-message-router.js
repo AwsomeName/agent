@@ -1250,6 +1250,7 @@ function createAgentMessageRouter(options = {}) {
 
   return {
     handle,
+    prefetchThreadWorkspaces: () => threads.prefetchWorkspaces(),
     shutdown: () => threads.shutdown(),
   };
 }

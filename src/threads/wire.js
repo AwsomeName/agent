@@ -52,9 +52,19 @@ function errorBody(error) {
   return { ok: false, error: { ...info, message: messages[info.code] } };
 }
 
-function splitBody(body) {
-  const text = JSON.stringify(body, (key, value) => typeof value === 'string'
+function serializeBody(body) {
+  return JSON.stringify(body, (key, value) => typeof value === 'string'
     ? redactCredentials(value) : value);
+}
+
+function splitBody(body) {
+  const chunks = trySplit(serializeBody(body));
+  if (!chunks) throw failure('INTERNAL');
+  return chunks;
+}
+
+function trySplit(text, limit = 32) {
+  if (Buffer.byteLength(text) > limit * PART_BYTES) return null;
   const chunks = [];
   let bytes = 0;
   let escaped = 0;
@@ -67,7 +77,7 @@ function splitBody(body) {
     const wireSize = size + Number(char === '"' || char === '\\');
     if (bytes + size > PART_BYTES || escaped + wireSize > budget) {
       chunks.push(text.slice(start, pos));
-      if (chunks.length >= 32) throw failure('INTERNAL');
+      if (chunks.length >= limit) return null;
       start = pos;
       bytes = escaped = 0;
     }
@@ -142,4 +152,4 @@ class Requests {
   }
 }
 
-module.exports = { UUID, failure, known, errorResult, errorBody, splitBody, Requests };
+module.exports = { UUID, failure, known, errorResult, errorBody, serializeBody, trySplit, splitBody, Requests };
