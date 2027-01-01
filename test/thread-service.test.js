@@ -147,8 +147,13 @@ test('directory scans uneven pages, filters non-project rows and resolves actual
   expect(cursor).toBeNull();
   expect(ids).toEqual(Array.from({ length: 108 }, (_, n) => 'id' + n));
   expect(await service.workspaces()).toEqual([{ path: cwd, updated_at: 1798000000000 }]);
+});
+
+test('a non-advancing Host cursor fails without poisoning a retry', async () => {
   rpc['thread/list'] = () => ({ data: [], nextCursor: 'repeat' });
   await expect(service.list(scope)).rejects.toMatchObject({ code: 'INTERNAL' });
+  rpc['thread/list'] = () => ({ data: [thread] });
+  expect((await service.list(scope)).threads).toHaveLength(1);
 });
 
 test('cold Studio stays read-only without snapshot/resume, loaded wins, other origins require confirmation', async () => {
@@ -399,7 +404,10 @@ test('inspect actual capabilities, preserve defaults and verify external route b
   expect(ais[1]).toMatchObject({ ready: true, label: 'agy', default_model: 'model', default_permission_mode: 'ask' });
   const input = { workspacePath: cwd, text: 'new', clientMessageId: randomUUID() };
   const spec = { ai: 'antigravity', model: 'model', permission_mode: 'ask' };
+  rpc['thread/list'] = () => ({ data: count('thread/start') ? [thread] : [] });
+  expect(await service.workspaces()).toEqual([]);
   await service.send({ ...input, newThread: spec });
+  expect(await service.workspaces()).toHaveLength(1);
   const model = latest('thread/start').model;
   expect(JSON.parse(Buffer.from(model.split('@')[1], 'hex'))).toEqual({
     harnessId: 'antigravity', model: { id: 'model' }, permissionModeId: 'ask',
@@ -477,4 +485,118 @@ test('service validation rejects non-text input and invalid message ids before m
   await expect(service.send({ ...scope, text: 'x', clientMessageId: 'invalid' }))
     .rejects.toMatchObject({ code: 'BAD_REQUEST' });
   expect(calls).toEqual([]);
+});
+
+test('a slow global scan yields a real first page, then fills in aliases once without repeating ids', async () => {
+  const alias = path.join(cwd, 'symlink');
+  fs.symlinkSync(cwd, alias, 'dir');
+  const another = path.join(cwd, 'other');
+  fs.mkdirSync(another);
+  const first = { ...thread, id: 'first' };
+  const second = { ...thread, id: 'second', cwd: alias };
+  const third = { ...thread, id: 'third', cwd: fs.existsSync(cwd.toUpperCase()) ? cwd.toUpperCase() : alias };
+  const unrelated = { ...thread, id: 'other', cwd: another };
+  let resume;
+  const gate = new Promise(resolve => { resume = resolve; });
+  rpc['thread/list'] = async params => {
+    if (params.useStateDbOnly) return { data: [unrelated] };
+    if (params.cwd) return { data: [unrelated, first, first] };
+    if (!params.cursor) return { data: [unrelated], nextCursor: 'tail' };
+    await gate;
+    return { data: [second, first, third, second] };
+  };
+  const work = service.workspaces();
+  const concurrent = service.workspaces();
+  let a, b;
+  try {
+    [a, b] = await Promise.all([service.list(scope), service.list({ workspacePath: alias })]);
+    for (const result of [a, b]) {
+      expect(result.threads.map(t => t.thread_id)).toEqual(['first']);
+      expect(result.next_cursor).toBeTruthy();
+    }
+    expect(count('thread/list')).toBe(3);
+    expect(count('codexhost/thread/tree/read')).toBe(1);
+  } finally { resume(); }
+  const results = await Promise.all([work, concurrent]);
+  expect(results[0]).toEqual(results[1]);
+  expect(results[0]).toHaveLength(2);
+  await expect(service.list({ workspacePath: another, cursor: a.next_cursor }))
+    .rejects.toMatchObject({ code: 'BAD_REQUEST' });
+  const rest = await service.list({ ...scope, cursor: a.next_cursor });
+  expect(rest.threads.map(t => t.thread_id)).toEqual(['second', 'third']);
+  expect(rest.next_cursor).toBeNull();
+  expect(await service.list({ ...scope, cursor: a.next_cursor })).toEqual(rest);
+  expect(count('thread/list')).toBe(3);
+});
+
+test('an empty lexical lookup still finds an alias on a late page', async () => {
+  const link = path.join(cwd, 'link');
+  fs.symlinkSync(cwd, link, 'dir');
+  let resume;
+  const gate = new Promise(resolve => { resume = resolve; });
+  rpc['thread/list'] = async params => {
+    if (params.cwd) return { data: [] };
+    if (!params.cursor) return { data: [], nextCursor: 'late' };
+    await gate;
+    return { data: [{ ...thread, cwd: link }] };
+  };
+  const result = service.list(scope);
+  try { await until(() => count('thread/list') === 3); } finally { resume(); }
+  expect((await result).threads.map(t => t.thread_id)).toEqual(['th']);
+  fs.unlinkSync(link);
+  expect((await service.list(scope)).threads).toEqual([]);
+  expect(await service.workspaces()).toEqual([]);
+});
+
+test('a refresh cannot shift a live cursor and directory notifications are coalesced', async () => {
+  const clock = jest.spyOn(Date, 'now');
+  const now = Date.now();
+  clock.mockReturnValue(now);
+  try {
+    const another = path.join(cwd, 'other');
+    fs.mkdirSync(another);
+    const rows = [thread, { ...thread, id: 'b' }, { ...thread, id: 'c' }];
+    rpc['thread/list'] = () => ({ data: rows });
+    const a = await service.list({ ...scope, limit: 1 });
+    expect(a.threads[0].thread_id).toBe('th');
+    rows.unshift({ ...thread, id: 'new' }, { ...thread, id: 'other', cwd: another });
+    for (let i = 0; i < 10; i++) changed('thread/started', 'new');
+    await wait(20);
+    expect(await service.workspaces()).toHaveLength(1);
+    expect(count('thread/list')).toBe(1);
+    clock.mockReturnValue(now + 10001);
+    const [fresh, projects] = await Promise.all([service.list(scope), service.workspaces()]);
+    expect(fresh.threads.map(t => t.thread_id)).toEqual(['new', 'th', 'b', 'c']);
+    expect(projects).toHaveLength(2);
+    expect(count('thread/list')).toBe(2);
+    const b = await service.list({ ...scope, cursor: a.next_cursor });
+    expect(b.threads.map(t => t.thread_id)).toEqual(['b', 'c']);
+    rows.splice(1, 1);
+    clock.mockReturnValue(now + 41000);
+    expect(await service.workspaces()).toHaveLength(1);
+    expect(count('thread/list')).toBe(3);
+    clock.mockReturnValue(now + 310000);
+    await expect(service.list({ ...scope, cursor: a.next_cursor })).rejects.toMatchObject({ code: 'BAD_REQUEST' });
+  } finally { clock.mockRestore(); }
+});
+
+test('the recent head can return before the next Host page, and a rename invalidates it', async () => {
+  let resume;
+  const gate = new Promise(resolve => { resume = resolve; });
+  rpc['thread/list'] = async params => {
+    if (!params.cursor) return { data: [thread], nextCursor: 'late' };
+    await gate;
+    return { data: [{ ...thread, id: 'later' }] };
+  };
+  let first;
+  try {
+    first = await service.list(scope);
+    expect(first.threads.map(t => t.thread_id)).toEqual(['th']);
+    expect(count('thread/list')).toBe(2);
+  } finally { resume(); }
+  const tail = await service.list({ ...scope, cursor: first.next_cursor });
+  expect(tail.threads.map(t => t.thread_id)).toEqual(['later']);
+  await service.rename({ ...scope, title: 'test name' });
+  expect((await service.list(scope)).threads[0].title).toBe('test name');
+  expect(count('thread/list')).toBe(4);
 });

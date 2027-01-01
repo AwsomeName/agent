@@ -1,7 +1,7 @@
 const { EventEmitter } = require('events');
 const { Host } = require('./host');
 const { fail, requireValue } = require('./thread-error');
-const { workspace, verify, list, workspaces, validId } = require('./directory');
+const { workspace, verify, list, workspaces, invalidate, validId } = require('./directory');
 const { read, history, readItem } = require('./history');
 const { response } = require('./interactions');
 const { create, options } = require('./options');
@@ -25,8 +25,12 @@ class ThreadService extends EventEmitter {
     this.groups = new Map();
     this.closers = new Set();
     this.pending = new Set();
-    this.onChange = frame => this.groups.get(frame.threadId)?.invalidate(frame);
+    this.onChange = frame => {
+      invalidate(this.host.client, frame);
+      this.groups.get(frame.threadId)?.invalidate(frame);
+    };
     this.onState = event => {
+      if (event.type === 'reset') invalidate(this.host.client, event);
       for (const group of this.groups.values()) group.state(event);
     };
     this.host.on('change', this.onChange);
@@ -125,6 +129,7 @@ class ThreadService extends EventEmitter {
       }
       throw error;
     }
+    if (newThread) invalidate(client);
     const id = receipt?.turn?.id || receipt?.turnId;
     if (!validId(id) || receipt.queued || client.clean(id) !== id) fail('OUTCOME_UNKNOWN');
     return { thread_id: threadId, turn_id: id, delivery: active === id || receipt.delivery === 'steered' ? 'steered' : 'started' };
@@ -176,6 +181,7 @@ class ThreadService extends EventEmitter {
     const { cwd, client } = await this.scope(workspacePath, threadId);
     writable(await read(client, cwd, threadId));
     await client.rpc('thread/name/set', { threadId, name: title }, true);
+    invalidate(client);
     const after = await read(client, cwd, threadId).catch(() => fail('OUTCOME_UNKNOWN'));
     return { thread: after.data.thread };
   }
