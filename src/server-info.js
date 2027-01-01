@@ -45,6 +45,7 @@ function collectCapabilityProbe(options = {}) {
   const traceID = currentTraceID(options);
 
   const grouped = {
+    codexhost_threads_v1: true,
     file: {
       tree: !!capabilities.file_tree,
       tree_paging: !!capabilities.file_tree_paging,

@@ -21,6 +21,7 @@ const AGENT_CAPABILITIES = [
   'terminal_basic',
   'capability_probe',
   'workspace_list',
+  'codexhost_threads_v1',
   'skill_inventory',
   'skill_probe',
   'tool_approval_ack',

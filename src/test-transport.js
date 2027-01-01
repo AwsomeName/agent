@@ -193,6 +193,7 @@ async function createTestContext({
   });
   const glmProxyService = new GlmProxyService();
   const router = createAgentMessageRouter({
+    workerSupervisor: utilityWorkerSupervisor,
     imClient,
     bridge,
     sessions,
@@ -394,6 +395,7 @@ async function runJsonlTestTransport({
   await context.termBridge?.killAll?.();
   await context.workspacePtyManager?.shutdown?.();
   await context.fileMutationService?.shutdown?.();
+  await context.router.shutdown();
   context.utilityWorkerSupervisor?.close();
 }
 

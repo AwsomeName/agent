@@ -1,4 +1,15 @@
 const ROUTES = [
+  ['thread_interrupt_request', 'thread-protocol', 'thread_response', 'P0'],
+  ['thread_respond_request', 'thread-protocol', 'thread_response', 'P0'],
+  ['thread_close_request', 'thread-protocol', 'thread_response', 'P0'],
+  ['thread_list_request', 'thread-protocol', 'thread_response', 'P1'],
+  ['thread_open_request', 'thread-protocol', 'thread_response', 'P1'],
+  ['thread_renew_request', 'thread-protocol', 'thread_response', 'P1'],
+  ['thread_history_request', 'thread-protocol', 'thread_response', 'P1'],
+  ['thread_item_request', 'thread-protocol', 'thread_response', 'P1'],
+  ['thread_options_request', 'thread-protocol', 'thread_response', 'P1'],
+  ['thread_send_request', 'thread-protocol', 'thread_response', 'P1'],
+  ['thread_rename_request', 'thread-protocol', 'thread_response', 'P1'],
   ['ping', 'agent-message-router', 'pong', 'P0'],
   ['cancel_generation', 'agent-message-router', 'cancel_generation_ack/error-on-reject', 'P0'],
   ['tool_approval_response', 'agent-message-router', 'tool_approval_ack/error-on-reject', 'P0'],
@@ -75,7 +86,12 @@ function routeDefinitionFor(ccType) {
   return ROUTE_BY_TYPE.get(ccType) || null;
 }
 
+function isThreadRequest(ccType) {
+  return routeDefinitionFor(ccType)?.handler === 'thread-protocol';
+}
+
 module.exports = {
+  isThreadRequest,
   AGENT_MESSAGE_CATALOG,
   routeDefinitionFor,
 };

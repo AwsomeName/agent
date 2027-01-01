@@ -1,0 +1,200 @@
+const { EventEmitter } = require('events');
+const { randomUUID } = require('crypto');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { E2EETransport } = require('../src/e2ee-transport');
+const { decryptText, encryptText, E2EE_CAPABILITY } = require('../src/e2ee-protocol');
+const { IMClient } = require('../src/im-client');
+const { createAgentMessageRouter } = require('../src/agent-message-router');
+const { sanitizeOutgoingCustomMessage } = require('../src/im-payload-budget');
+const { collectServerMeta, collectCapabilityProbe } = require('../src/server-info');
+const { errorBody, failure, splitBody } = require('../src/threads/wire');
+const vectors = require('./fixtures/codexhost-threads-v1-vectors.json');
+
+jest.mock('../src/seq-store', () => ({ SeqStore: class { next() { return 1; } } }));
+jest.mock('@tencentcloud/chat', () => ({
+  EVENT: { MESSAGE_RECEIVED: 'in', NET_STATE_CHANGE: 'network', KICKED_OUT: 'kick' },
+  TYPES: { MSG_CUSTOM: 'custom' },
+  create: () => Object.assign(new (require('events').EventEmitter)(), {
+    setLogLevel() {}, createCustomMessage: msg => msg, sendMessage: jest.fn(),
+  }),
+}));
+
+const { app, agent } = vectors;
+const key = direction => Buffer.from(vectors.keys_hex[direction], 'hex');
+let root, im, transport, router, service, frames, record;
+function request(op, body = { workspace_path: root }) {
+  return { cc_type: 'thread_' + op + '_request', v: 1, request_id: randomUUID(),
+    part: 0, parts: 1, body: JSON.stringify(body) };
+}
+function context(f) {
+  return [f.cc_type, f.request_id, '', 'body:' + f.part + '/' + f.parts].join('\u001f');
+}
+function encrypt({ body, ...outer }) {
+  return { ...outer, body_e2ee: encryptText(body, {
+    sender: app, recipient: agent, keyID: vectors.key_id,
+    key: key('app_to_agent'), fieldContext: context(outer),
+  }) };
+}
+function decrypt(message) {
+  expect(message).not.toHaveProperty('body');
+  return decryptText(message.body_e2ee, {
+    key: key('agent_to_app'), sender: agent, recipient: app, fieldContext: context(message),
+  });
+}
+function incoming(frame, from = app) {
+  im.tim.emit('in', { data: [{ from, type: 'custom', payload: { data: JSON.stringify(frame) } }] });
+  return im._drainPromise;
+}
+
+beforeEach(async () => {
+  root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'thread-im-')));
+  frames = [];
+  record = { state: 'verified', capability: E2EE_CAPABILITY, key_id: vectors.key_id,
+    ever_verified: true, handshake: { handshake_id: 'verified-handshake' } };
+  transport = new E2EETransport({ agentID: agent, keyStore: {
+    get: () => record, stateFor: () => record?.state || 'legacy',
+    handshakeMatches: () => true, keyMaterial: (_, direction) => key(direction),
+  } });
+  transport.readySendSucceeded(app, record.handshake.handshake_id);
+  im = new IMClient('app', agent, 'synthetic', {
+    e2eeTransport: transport, isTrustedSender: id => id === app, isTrustedRecipient: id => id === app,
+  });
+  im.tim.sendMessage.mockImplementation(async msg => { frames.push(JSON.parse(msg.payload.data)); });
+  service = Object.assign(new EventEmitter(), {
+    list: jest.fn(async () => ({ threads: [], next_cursor: null })), close: jest.fn(),
+  });
+  router = createAgentMessageRouter({ imClient: im, threadService: service, pairedClientIDs: new Set([app]),
+    workspaceDiscoveryOptions: { homeDir: root, stateDir: root } });
+  im.onMessage(router.handle);
+  await im.startMessageDelivery();
+});
+afterEach(async () => {
+  await router.shutdown();
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('shared vectors reproduce each field context, nonce and ciphertext', () => {
+  for (const vector of [vectors.list, vectors.multipart, vectors.response, vectors.error, ...vectors.merged.output]) {
+    const inbound = vector.direction === 'app_to_agent';
+    expect(splitBody(vector.body)).toEqual(vector.frames.map(f => f.plain.body));
+    for (const { plain, encrypted, field_context } of vector.frames) {
+      const { message_id, nonce } = encrypted.body_e2ee;
+      expect(field_context).toBe(context(plain));
+      expect(encryptText(plain.body, {
+        sender: inbound ? app : agent, recipient: inbound ? agent : app,
+        key: key(vector.direction), keyID: vectors.key_id, messageID: message_id,
+        nonce: Buffer.from(nonce, 'base64'), fieldContext: field_context,
+      })).toEqual(encrypted.body_e2ee);
+      expect(inbound ? transport.readThreadBody(app, encrypted) : decrypt(encrypted)).toBe(plain.body);
+    }
+  }
+  expect(errorBody(failure('TURN_CHANGED', { active_turn_id: 't2' }))).toEqual(vectors.error.body);
+});
+
+test('encrypted multipart in both directions survives reordering, duplicate parts, Unicode and the IM budget', async () => {
+  const data = { threads: [{ title: '🪴'.repeat(5000) }], next_cursor: null };
+  service.list.mockResolvedValueOnce(data);
+  const f = request('list', { workspace_path: root, cursor: 'a'.repeat(6450) + '🌎'.repeat(50) });
+  const parts = splitBody(JSON.parse(f.body));
+  const chunks = parts.map((body, part) => encrypt({ ...f, body, part, parts: parts.length }));
+  for (const piece of [chunks[1], chunks[1], chunks[0]]) await incoming(piece);
+  expect(service.list).toHaveBeenCalledTimes(1);
+  expect(frames).toHaveLength(4);
+  for (const [part, message] of frames.entries()) {
+    expect(message).toMatchObject({ v: 1, cc_type: 'thread_response', request_id: f.request_id, parts: 4, part });
+    expect(Buffer.byteLength(JSON.stringify(message))).toBeLessThanOrEqual(11264);
+    expect(message).not.toHaveProperty('payload_truncated');
+  }
+  expect(JSON.parse(frames.map(decrypt).join(''))).toEqual({ ok: true, data });
+});
+
+test('rejects plaintext, mixed and tampered frames without changing encryption or executing calls', async () => {
+  const part = encrypt({ ...request('list'), parts: 2 });
+  for (const bad of [request('list'), { ...encrypt(request('list')), body: '{}' },
+    { ...part, part: 1 }, { ...encrypt(request('list')), request_id: randomUUID() }]) await incoming(bad);
+  expect(frames).toHaveLength(4);
+  for (const f of frames) expect(JSON.parse(decrypt(f)).error.code).toBe('ENCRYPTION_REQUIRED');
+  await incoming(encrypt(request('list')), 'removed');
+  expect(service.list).not.toHaveBeenCalled();
+  expect(transport.stateFor(app)).toBe('verified');
+  await incoming(encrypt(request('list')));
+  expect(service.list).toHaveBeenCalledTimes(1);
+});
+
+test('outgoing failures cannot fall back or disable legacy encrypted fields', async () => {
+  const f = { ...request('list'), cc_type: 'thread_response' };
+  expect(() => transport.wrapOutgoing(app, f, { maxBytes: 200 })).toThrow();
+  expect(() => sanitizeOutgoingCustomMessage({ ...f, body: 'a'.repeat(12000) })).toThrow();
+  const spy = jest.spyOn(transport, '_encryptField').mockImplementationOnce(() => { throw new Error(); });
+  await incoming(encrypt(request('list')));
+  expect(spy).toHaveBeenCalled();
+  expect(frames).toEqual([]);
+  await im.sendCustomMessage(app, 'agent_text', { content: 'legacy field' });
+  expect(frames[0]).toHaveProperty('content_e2ee');
+  expect(frames[0]).not.toHaveProperty('content');
+  transport.outboundReadyHandshakes.clear();
+  await incoming(encrypt(request('list')));
+  record.state = 'unavailable';
+  await incoming(request('list'));
+  record = null;
+  await incoming(request('list'));
+  expect(frames).toHaveLength(1);
+  expect(service.list).toHaveBeenCalledTimes(1);
+});
+
+test('legacy client keeps thread JSON intact, even when quotes expand it on the wire', async () => {
+  transport.forgetClient(app);
+  record = null;
+  const data = { threads: [{ title: '"'.repeat(12000) }], next_cursor: null };
+  service.list.mockResolvedValueOnce(data);
+  await incoming(request('list'));
+  expect(frames.length).toBeGreaterThan(1);
+  expect(JSON.parse(frames.map(f => f.body).join('')).data).toEqual(data);
+  for (const f of frames) expect(Buffer.byteLength(JSON.stringify(f))).toBeLessThanOrEqual(11264);
+});
+
+test('interrupt, respond and close bypass an unresolved ordered request', async () => {
+  const watch = { id: 'watch', close: jest.fn() };
+  service.open = async () => ({ watch, turns: [] });
+  service.interrupt = jest.fn(async () => ({}));
+  service.respond = jest.fn(async () => ({}));
+  const base = { workspace_path: root, thread_id: 'th' };
+  await incoming(encrypt(request('open', base)));
+  const { subscription_id } = JSON.parse(decrypt(frames[0])).data;
+  let release;
+  const waiting = new Promise(resolve => { release = resolve; });
+  service.list.mockReturnValueOnce(waiting);
+  const draining = incoming(encrypt(request('list')));
+  incoming(encrypt(request('list')));
+  const done = new Promise(resolve => {
+    im.tim.sendMessage.mockImplementation(async message => {
+      frames.push(JSON.parse(message.payload.data));
+      if (frames.length === 4) resolve();
+    });
+  });
+  incoming(encrypt(request('interrupt', { ...base, turn_id: 't' })));
+  incoming(encrypt(request('respond', { ...base, interaction_id: 'x', action_id: 'deny' })));
+  incoming(encrypt(request('close', { subscription_id })));
+  await done;
+  expect(watch.close).toHaveBeenCalled();
+  expect(service.interrupt).toHaveBeenCalled();
+  expect(service.respond).toHaveBeenCalled();
+  expect(service.list.mock.calls.length).toBeLessThanOrEqual(1);
+  release({});
+  await draining;
+  expect(service.list).toHaveBeenCalledTimes(2);
+});
+
+test('successful probe and meta retain the flag through diagnostic compaction', async () => {
+  const meta = collectServerMeta({ runtimeMeta: { id: 'test' } });
+  const probe = collectCapabilityProbe({ runtimeMeta: { id: 'test' } });
+  const huge = Array.from({ length: 200 }, (_, i) => ({ id: String(i), label: 'x'.repeat(300) }));
+  await im.sendCustomMessage(app, 'server_meta', { ...meta, runtimes: huge });
+  await im.sendCustomMessage(app, 'capability_probe_response', { ...probe, runtime_probe: { runtimes: huge } });
+  expect(frames[0].capabilities.codexhost_threads_v1).toBe(true);
+  expect(frames[1].capability_map.codexhost_threads_v1).toBe(true);
+  expect(frames[1].capability_probe_complete).toBe(true);
+  for (const f of frames) expect(Buffer.byteLength(JSON.stringify(f))).toBeLessThanOrEqual(11264);
+});

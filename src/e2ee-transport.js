@@ -31,6 +31,7 @@ class E2EETransport {
     this.handshakeTimeoutMs = Math.max(1000, Number(options.handshakeTimeoutMs || 8000));
     this.handshakeTimers = new Map();
     this.forcedStandardClients = new Set();
+    this.protectedThreadClients = new Set();
     this.unavailableNotifiedClients = new Set();
     // Persisted `verified` proves the v2 handshake record, but it does not prove
     // that this process has successfully sent e2ee_ready through IM. Keep that
@@ -49,6 +50,7 @@ class E2EETransport {
     else if (active) clearTimeout(active);
     this.handshakeTimers.delete(clientID);
     this.forcedStandardClients.delete(clientID);
+    this.protectedThreadClients.delete(clientID);
     this.unavailableNotifiedClients.delete(clientID);
     this.outboundReadyHandshakes.delete(clientID);
   }
@@ -362,7 +364,45 @@ class E2EETransport {
     return changed ? next : message;
   }
 
+  // A failure in a legacy text field must never downgrade an existing watch.
+  _threadKey(clientID) {
+    const record = this.keyStore?.get(clientID);
+    if (record?.ever_verified || record?.state === 'verified' || record?.verified_at) {
+      this.protectedThreadClients.add(clientID);
+    }
+    if (!this.protectedThreadClients.has(clientID)) return null;
+    if (record?.state !== 'verified' || record.capability !== E2EE_CAPABILITY
+        || this.forcedStandardClients.has(clientID)
+        || !record.handshake?.handshake_id
+        || this.outboundReadyHandshakes.get(clientID) !== record.handshake.handshake_id) {
+      throw new Error('Thread encryption unavailable');
+    }
+    return record;
+  }
+
+  readThreadBody(clientID, frame) {
+    const record = this._threadKey(clientID);
+    if (!record && frame.body_e2ee === undefined) return frame.body;
+    if (!record || frame.body !== undefined || validateTextEnvelope(frame.body_e2ee) !== record.key_id) {
+      throw new Error('Thread encryption required');
+    }
+    return this._decryptField(clientID, frame, `body:${frame.part}/${frame.parts}`,
+      frame.body_e2ee, this.keyStore.keyMaterial(record, 'app_to_agent'));
+  }
+
   wrapOutgoing(clientID, inner, options = {}) {
+    if (inner?.cc_type === 'thread_event' || inner?.cc_type === 'thread_response') {
+      const record = this._threadKey(clientID);
+      const { body, ...outer } = inner;
+      const frame = record ? {
+        ...outer,
+        body_e2ee: this._encryptField(clientID, inner, `body:${inner.part}/${inner.parts}`, body, record),
+      } : inner;
+      if (Buffer.byteLength(JSON.stringify(frame)) > Math.min(options.maxBytes || Infinity, 11 * 1024)) {
+        throw new Error('Thread frame exceeds IM budget');
+      }
+      return frame;
+    }
     if (inner?.cc_type === 'e2ee_offer') return this._plaintextOffer(clientID, inner);
     if (inner?.cc_type === 'e2ee_ready') return this._plaintextReady(clientID, inner);
     if (inner?.cc_type === 'e2ee_unavailable') return this._plaintextUnavailable(inner);
@@ -398,6 +438,7 @@ class E2EETransport {
     } catch {
       return false;
     }
+    this.protectedThreadClients.add(clientID);
     this.outboundReadyHandshakes.set(clientID, handshakeID);
     return true;
   }

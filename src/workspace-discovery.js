@@ -207,6 +207,10 @@ function collectWorkspaceRecords(options, configuredEntries, exists) {
     });
   }
 
+  for (const entry of options.threadRecords || []) {
+    upsert({ workspacePath: entry.path, kind: 'recent', lastUsedAt: entry.updated_at });
+  }
+
   for (const entry of configuredEntries) {
     const record = typeof entry === 'string' ? { path: entry } : (entry || {});
     upsert({
@@ -275,9 +279,12 @@ async function canonicalizeWorkspaceRecords(workspaces, options = {}) {
 
 async function collectWorkspacesAsync(options = {}) {
   const homeDir = options.homeDir || os.homedir();
-  const configured = await configuredWorkspaceEntriesAsync({ ...options, homeDir });
+  const [configured, threadRecords] = await Promise.all([
+    configuredWorkspaceEntriesAsync({ ...options, homeDir }),
+    options.threadWorkspaces?.(),
+  ]);
   const candidates = collectWorkspaceRecords(
-    { ...options, homeDir },
+    { ...options, homeDir, threadRecords },
     configured,
     () => true
   );

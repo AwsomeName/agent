@@ -493,6 +493,9 @@ function emergencyShrink(envelope, maxBytes = MAX_CUSTOM_DATA_BYTES) {
     payload_truncated: true,
     payload_truncation_reason: 'im_custom_payload_budget',
   };
+  if (envelope.cc_type === 'server_meta' && envelope.capabilities?.codexhost_threads_v1) {
+    keep.capabilities = { codexhost_threads_v1: true };
+  }
   if (envelope.input && typeof envelope.input === 'object') {
     keep.input = sanitizeObject(envelope.input, { largeFieldLimitBytes: 300, textLimitBytes: 500, maxItems: 5 });
   }
@@ -558,6 +561,12 @@ function fitCoreTextPayload(envelope, key, maxBytes) {
 }
 
 function sanitizeOutgoingCustomMessage(envelope, maxBytes = MAX_CUSTOM_DATA_BYTES) {
+  if (envelope.cc_type === 'thread_response' || envelope.cc_type === 'thread_event') {
+    if (jsonBytes(envelope) > Math.min(maxBytes, 11 * 1024)) {
+      throw Object.assign(new Error('Thread frame exceeds IM budget'), { code: 'IM_PAYLOAD_BUDGET_EXCEEDED' });
+    }
+    return envelope;
+  }
   // The router can send a correlated error if the complete list cannot fit.
   if (envelope.cc_type === 'usage_subscriptions_response' && jsonBytes(envelope) > maxBytes) {
     const error = new Error('Subscription response exceeds the transport budget');

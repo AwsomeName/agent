@@ -57,3 +57,5 @@ its `request_id` as `target_request_id`.
 
 Check the returned `ok` and `delivered` flags. Controls expire when the
 turn ends or when another CodexHost client resolves the request.
+
+See [Shared CodexHost threads v1](CODEXHOST_THREADS.md) for paired-device project browsing, subscriptions and turn control.

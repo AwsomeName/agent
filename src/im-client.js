@@ -4,6 +4,7 @@ global.WebSocket = WebSocket;
 const path = require('path');
 const os = require('os');
 const { SeqStore } = require('./seq-store');
+const { isThreadRequest } = require('./agent-message-catalog');
 
 const { CURRENT_PROTOCOL_VERSION, MIN_PROTOCOL_VERSION } = require('./constants');
 const { senderEnvelope } = require('./runtime-manifest');
@@ -12,6 +13,9 @@ const requestLifecycle = require('./request-lifecycle');
 const PROTOCOL_VERSION = CURRENT_PROTOCOL_VERSION;
 const E2EE_BOOTSTRAP_DUPLICATE_WINDOW_MS = 6000;
 const BYPASS_CONTROL_TYPES = new Set([
+  'thread_interrupt_request',
+  'thread_respond_request',
+  'thread_close_request',
   'cancel_generation',
   'tool_approval_response',
   'question_answer',
@@ -93,7 +97,7 @@ class IMClient {
         // any E2EE feedback before canonical pairing has been reconciled.
         if (this._e2eeTransport && !this._isTrustedIncoming({ from: msg.from, data })) {
           Promise.resolve(this._refreshTrustedSenders?.()).catch(() => {});
-          console.warn(`[E2EE] Ignored unpaired sender client=${msg.from}`);
+          if (!isThreadRequest(data.cc_type)) console.warn(`[E2EE] Ignored unpaired sender client=${msg.from}`);
           continue;
         }
         if (this._e2eeTransport) {
@@ -160,6 +164,10 @@ class IMClient {
             continue;
           }
           data = prepared.data;
+        }
+        if (isThreadRequest(data.cc_type) && Buffer.byteLength(msg.payload.data) > 11 * 1024) {
+          this.threadProtocol?.reject(msg.from, data, 'BAD_REQUEST');
+          continue;
         }
         const incoming = { from: msg.from, data, msg };
         if (this._deliveryStarted && BYPASS_CONTROL_TYPES.has(data.cc_type)) {
@@ -284,6 +292,14 @@ class IMClient {
   startMessageDelivery() {
     if (this._deliveryStarted) return this._drainPromise || Promise.resolve();
     this._deliveryStarted = true;
+    for (const incoming of [...this._pendingMessages]) {
+      const type = incoming.data.cc_type;
+      if (isThreadRequest(type) && BYPASS_CONTROL_TYPES.has(type)
+          && !this._controlBlockedBySecurityBarrier(incoming)) {
+        this._pendingMessages.splice(this._pendingMessages.indexOf(incoming), 1);
+        this._acceptControlIncoming(incoming);
+      }
+    }
     return this._drainIncomingQueue();
   }
 
@@ -341,7 +357,19 @@ class IMClient {
     throw error;
   }
 
+  bindThreadProtocol(protocol) {
+    this.threadProtocol = protocol;
+    return this._e2eeTransport;
+  }
+
   revokeClient(clientID) {
+    this.threadProtocol?.revoke(clientID);
+    for (const queue of [this._pendingMessages, this._pendingControlMessages,
+      this._pendingCancelMessages, this._pendingControlAuthMessages]) {
+      for (let i = queue.length - 1; i >= 0; i--) {
+        if (queue[i].from === clientID && isThreadRequest(queue[i].data.cc_type)) queue.splice(i, 1);
+      }
+    }
     this._cancelE2EERetries(clientID);
     this._e2eeTransport?.forgetClient?.(clientID);
   }
@@ -365,6 +393,7 @@ class IMClient {
 
   _messageMetadata(incoming) {
     const data = incoming?.data || {};
+    if (isThreadRequest(data.cc_type)) return `cc_type=${data.cc_type}`;
     return `cc_type=${data.cc_type || ''} request_id=${data.request_id || ''} trace_id=${data.trace_id || data.traceId || ''}`;
   }
 
@@ -452,7 +481,7 @@ class IMClient {
   }
 
   _scheduleControl(incoming) {
-    const cancelLane = incoming?.data?.cc_type === 'cancel_generation';
+    const cancelLane = ['cancel_generation', 'thread_interrupt_request'].includes(incoming?.data?.cc_type);
     const active = cancelLane ? this._activeCancelCount : this._activeControlCount;
     const maxActive = cancelLane ? this._maxConcurrentCancels : this._maxConcurrentControls;
     const pending = cancelLane ? this._pendingCancelMessages : this._pendingControlMessages;
@@ -522,6 +551,10 @@ class IMClient {
     console.warn(`[IM] Incoming queue rejected code=${code} ${metadata}`);
     if (!this._isTrustedIncoming(incoming)) return false;
     const data = incoming?.data || {};
+    if (isThreadRequest(data.cc_type)) {
+      this.threadProtocol?.reject(incoming.from, data, 'INTERNAL');
+      return false;
+    }
     const traceID = data.trace_id || data.traceId || '';
     this._scheduleRejectionFeedback({
       to: incoming.from,
@@ -691,7 +724,11 @@ class IMClient {
       payload.trace_id = traceId;
       payload.traceId = payload.traceId || traceId;
     }
-    const envelope = sanitizeOutgoingCustomMessage({
+    const thread = ccType === 'thread_event' || ccType === 'thread_response';
+    const envelope = sanitizeOutgoingCustomMessage(thread ? {
+      cc_type: ccType, v: 1, request_id: payload.request_id,
+      part: payload.part, parts: payload.parts, body: payload.body,
+    } : {
       cc_type: ccType,
       v: PROTOCOL_VERSION,
       min_v: MIN_PROTOCOL_VERSION,

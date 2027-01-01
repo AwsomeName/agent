@@ -1,3 +1,4 @@
+const { ThreadProtocol } = require('./thread-protocol');
 const { collectCapabilityProbe, collectServerMeta } = require('./server-info');
 const {
   handleSessionCreate,
@@ -125,6 +126,26 @@ function createAgentMessageRouter(options = {}) {
   const register = (types, handler) => {
     for (const type of types) routeHandlers.set(type, handler);
   };
+
+  const threads = new ThreadProtocol({
+    imClient, pairedClientIDs, workspaceDiscoveryOptions, now,
+    service: options.threadService,
+    serviceFactory: options.threadServiceFactory,
+    worker: options.workerSupervisor,
+  });
+  register([
+    'thread_interrupt_request',
+    'thread_respond_request',
+    'thread_close_request',
+    'thread_list_request',
+    'thread_open_request',
+    'thread_renew_request',
+    'thread_history_request',
+    'thread_item_request',
+    'thread_options_request',
+    'thread_send_request',
+    'thread_rename_request',
+  ], (from, data) => threads.handle(from, data));
 
   register(['usage_subscriptions_request'], async (from, data) => {
     const correlation = { request_id: data.request_id || '', trace_id: trace.getTraceId() || data.trace_id || '' };
@@ -310,6 +331,7 @@ function createAgentMessageRouter(options = {}) {
     await clientRemoveHandler(imClient, from, data, pairedClientIDs, {
       ...clientRemoveOptions,
       onClientRemoved: async (clientID) => {
+        threads.revoke(clientID);
         await workspacePtyManager?.closeByClient(clientID, 'client_unpaired');
         return originalOnClientRemoved ? originalOnClientRemoved(clientID) : true;
       },
@@ -427,7 +449,10 @@ function createAgentMessageRouter(options = {}) {
       data,
       sessions,
       agentID: imClient.userID || config.agentUserID,
-      options: workspaceDiscoveryOptions,
+      options: {
+        ...workspaceDiscoveryOptions,
+        threadWorkspaces: () => pairedClientIDs.has(from) ? threads.workspaces() : [],
+      },
     });
     return true;
   });
@@ -517,6 +542,10 @@ function createAgentMessageRouter(options = {}) {
       if (!routeHandler) throw new Error(`Route catalog handler missing for ${routeDefinition.cc_type}`);
       return await routeHandler(from, data, context);
     } catch (error) {
+      if (routeDefinition.handler === 'thread-protocol') {
+        console.warn('[Threads] DISPATCH_FAILED');
+        return true;
+      }
       const traceID = trace.getTraceId() || data.trace_id || data.traceId || data.request_id || '';
       console.error(
         `[Router] handler failed cc_type=${data.cc_type} request=${data.request_id || ''} `
@@ -1221,6 +1250,7 @@ function createAgentMessageRouter(options = {}) {
 
   return {
     handle,
+    shutdown: () => threads.shutdown(),
   };
 }
 
