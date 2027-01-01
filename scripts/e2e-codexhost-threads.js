@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Live, opt-in acceptance test. Consumes model quota and archives its own threads.
 // node scripts/e2e-codexhost-threads.js [--ai codex|claude-code|antigravity] [--case 1..9|4a|4b|5a|6a]
+// --case 7 uses empty threads and can run without a model catalog.
 // 4b uses a local Codex CLI (override with CODEX_BIN) and the native Codex
 // profile visible to the Host. Its cwd, HOME and temporary files are isolated.
 // Only directory enumeration reads existing projects. Output is counts and check codes only.
@@ -1020,6 +1021,7 @@ async function permissions({ a, b, home, child }, pc) {
   await a.request('rename', request, ['ENCRYPTION_REQUIRED'], true);
   const v = await b.open(scope);
   const observer = await a.open(scope);
+  check(observer.data.thread.ai.id === pc.ai && v.data.thread.ai.id === pc.ai, 'WRONG_PROVIDER');
   check(observer.data.thread.title !== request.title, 'PLAINTEXT_EXECUTED');
   child.send({ remove: b.id });
   await until('REVOKE', () => b.removed, 5000);
@@ -1220,8 +1222,8 @@ async function provider(root, ai, web, selected) {
   await withPair(root, web, async pair => {
     const catalog = await rpc(web, 'codexhost/harness/inspect', { harnessId: ai });
     const preferred = { codex: /luna|mini/i, 'claude-code': /haiku/i, antigravity: /flash|hydrogen/i };
-    const model = catalog.catalog.models.find(m => preferred[ai].test(m.ref.id))?.ref;
-    check(model, 'NO_FAST_MODEL');
+    const model = catalog.catalog?.models?.find(m => preferred[ai].test(m.ref.id))?.ref;
+    check(model || selected.every(n => n === 7), 'NO_FAST_MODEL');
     const pc = new Desktop(web, ai, pair.home, model);
     try {
       await pc.connect();
