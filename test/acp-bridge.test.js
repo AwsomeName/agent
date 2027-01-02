@@ -219,7 +219,7 @@ function createPermissionControllerFactory(observed, options = {}) {
 
 describe('ACP V1 protocol prototype', () => {
   test('repository retains the request-bound Stop convergence implementation', () => {
-    expect(require('../package.json').version).toMatch(/^0\.8\.\d+$/);
+    expect(require('semver').gte(require('../package.json').version, '0.8.0')).toBe(true);
     expect(typeof AcpBridge.prototype.cancelGeneration).toBe('function');
     expect(typeof AcpBridge.prototype._cancelActiveTurn).toBe('function');
     expect(typeof AcpBridge.prototype._sendStreamEnd).toBe('function');

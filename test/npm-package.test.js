@@ -22,6 +22,9 @@ describe('Agent npm release package', () => {
       'src/cli.js',
       'src/subscription-probe.js',
       'CODEXHOST.md',
+      'CODEXHOST_THREADS.md',
+      'src/thread-protocol.js',
+      'src/threads/thread-service.js',
       'src/runtimes/codexhost.js',
       'src/codexhost-http.js',
       'src/codexhost-bridge.js',
@@ -42,6 +45,7 @@ describe('Agent npm release package', () => {
       'src/native/chatcc-file-atomic.c',
     ]));
     expect(files.some(file => file.startsWith('src/native/bin/'))).toBe(false);
+    expect(files.some(file => file.startsWith('scripts/'))).toBe(false);
     expect(files).not.toContain('src/pty-upgrade-preservation.js');
     expect(files.some(file => /(^|\/)(tests?|credentials\.json|sessions\.json|seq\.json|\.env)(\/|$)/i.test(file)))
       .toBe(false);

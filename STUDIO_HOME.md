@@ -3,10 +3,10 @@ schema: studio-home/v2
 project: cclink-agent
 repo: AwsomeName/agent
 kind: tool
-updated: 2026-12-28
+updated: 2027-01-02
 reviewed: 2026-12-28
 phase: 测试
-dev: 0.8.63
+dev: 0.9.0-beta.1
 ---
 
 # CCLink Agent
@@ -19,8 +19,9 @@ CCLink Agent 在用户控制的主机上运行，让已授权的客户端访问�
 - 当前重点：验证 Studio 持久终端在真实客户端断线后的续接、降级提示和 Linux arm64 兼容性。
 - 统计范围：主机端工程验证。设备实装、真人验收和客户端版本分别核实。
 - 精选：AG-001 AG-006 AG-011 AG-016 AG-017 AG-021
-- 版本说明：[chatcc-agent 0.8.63](package.json) 对应 [v0.8.63](https://github.com/AwsomeName/agent/tree/v0.8.63)。已在 [npm](https://www.npmjs.com/package/chatcc-agent/v/0.8.63) 发布，gitHead 对应 [f1f3f6c](https://github.com/AwsomeName/agent/commit/f1f3f6ccc5b5177d72df480c7fd14267dcbab57d)。
-- 源码：[AwsomeName/agent](https://github.com/AwsomeName/agent) · main · MIT
+- 测试版：[chatcc-agent 0.9.0-beta.1](package.json) · npm `next` · [Shared CodexHost threads](CODEXHOST_THREADS.md)
+- 稳定版：chatcc-agent 0.8.63 对应 [v0.8.63](https://github.com/AwsomeName/agent/tree/v0.8.63)。已在 [npm](https://www.npmjs.com/package/chatcc-agent/v/0.8.63) 发布，gitHead 对应 [f1f3f6c](https://github.com/AwsomeName/agent/commit/f1f3f6ccc5b5177d72df480c7fd14267dcbab57d)。
+- 源码：[AwsomeName/agent](https://github.com/AwsomeName/agent) · codexhost-threads · MIT
 
 ## 研发进度
 
@@ -72,6 +73,9 @@ CCLink Agent 在用户控制的主机上运行，让已授权的客户端访问�
 | 2026-12-27 | 0.8.61 随包提供四种 Unix 预编译文件。Studio 可发现能力、打开独立终端、按游标重连并续租。 | [终端契约与验证](PTY_TERMINAL_PLAN.md) |
 | 2026-12-28 | 0.8.62 整合 Claude 与文件模块拆分、回放和用量验证、订阅查询与可选 CodexHost。 | [工程说明](README.md) |
 | 2026-12-28 | 0.8.63 优先读取 CodexHost 顶层 Web 就绪记录，兼容旧路径。立即停止时仅对原线程、原轮次有限重试。 | [接入说明](CODEXHOST.md) |
+| 2027-01-02 | 0.9.0-beta.1 adds `codexhost_threads_v1` for paired devices to browse and continue shared project threads. This feature requires CodexHost running on the Agent machine. Existing sessions, chat, files and terminals remain available. | [Thread protocol](CODEXHOST_THREADS.md) |
+
+**0.9.0-beta.1 limitations** — Thread messages support text only. Commands already started by Codex may run to completion after an interrupt. Testing on physical mobile devices and live conversations with CodexHost 0.71 are still pending.
 
 ### 发布
 

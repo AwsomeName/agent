@@ -1,4 +1,5 @@
 const fs = require('fs');
+const semver = require('semver');
 const path = require('path');
 const { spawnSync } = require('child_process');
 const {
@@ -174,28 +175,17 @@ function probeInstalledNodePty(prefix, options = {}) {
   }
 }
 
-function parseVersionParts(version) {
-  return String(version || '')
-    .trim()
-    .replace(/^v/i, '')
-    .split(/[.-]/)
-    .map(part => {
-      const match = part.match(/^\d+/);
-      return match ? Number(match[0]) : 0;
-    });
+function parseAgentVersion(value) {
+  // Maintenance requests also accept a two-component version such as v0.9.
+  const version = String(value || '').trim().replace(/^v/i, '')
+    .replace(/^(\d+\.\d+)(?=$|[-+])/, '$1.0');
+  return semver.parse(version);
 }
 
 function isVersionNewer(latestVersion, currentVersion) {
-  const latest = parseVersionParts(latestVersion);
-  const current = parseVersionParts(currentVersion);
-  const length = Math.max(latest.length, current.length, 3);
-  for (let index = 0; index < length; index += 1) {
-    const left = latest[index] || 0;
-    const right = current[index] || 0;
-    if (left > right) return true;
-    if (left < right) return false;
-  }
-  return false;
+  const latest = parseAgentVersion(latestVersion);
+  const current = parseAgentVersion(currentVersion);
+  return Boolean(latest && current && semver.gt(latest, current));
 }
 
 function normalizeNpmPackageVersion(value) {
@@ -256,7 +246,8 @@ function runNpmUpgrade(payload = {}, options = {}) {
       registryRetried = Boolean(latestResult.retried || registryRetried);
     }
 
-    if (latestVersion && !versionNewer(latestVersion, oldVersion)) {
+    if (!latestVersion) throw new Error('npm returned an empty Agent version');
+    if (!versionNewer(latestVersion, oldVersion)) {
       return {
         success: true,
         old_version: oldVersion,
@@ -271,7 +262,7 @@ function runNpmUpgrade(payload = {}, options = {}) {
       };
     }
 
-    const packageSpec = latestVersion ? `chatcc-agent@${latestVersion}` : 'chatcc-agent@latest';
+    const packageSpec = `chatcc-agent@${latestVersion}`;
     const ptyBefore = probePty(npmPrefix);
     const installResult = installer({
       packageSpec,
@@ -286,7 +277,7 @@ function runNpmUpgrade(payload = {}, options = {}) {
     resolvedRegistry = installResult.registry || resolvedRegistry;
     registryRetried = Boolean(installResult.registry_retried || registryRetried);
     const newVersion = installedVersion(npmPrefix) || oldVersion;
-    if (latestVersion && versionNewer(latestVersion, newVersion)) {
+    if (versionNewer(latestVersion, newVersion)) {
       throw new Error(
         `npm install completed but installed version is still ${newVersion}; expected ${latestVersion}. `
         + `Please run: ${commandBuilder(null, latestVersion, resolvedRegistry)}`
@@ -355,7 +346,6 @@ module.exports = {
   npmInstallGlobalArgs,
   npmOutput,
   npmOutputResult,
-  parseVersionParts,
   probeInstalledNodePty,
   runNpmUpdateCheck,
   runNpmUpgrade,

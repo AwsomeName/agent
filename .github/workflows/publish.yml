@@ -49,8 +49,15 @@ jobs:
       - name: Publish
         run: |
           echo "::notice::Node $(node -v), npm $(npm -v)"
+          # Invalid versions must fail before npm publish can default to latest.
+          dist_tag=$(node -e '
+            const { SemVer } = require("semver");
+            const version = new SemVer(require("./package.json").version);
+            console.log(version.prerelease.length ? "next" : "latest");
+          ')
+          echo "::notice::Publishing $GITHUB_REF_NAME with npm dist-tag $dist_tag"
           status=0
-          npm publish --provenance --access public --ignore-scripts --loglevel=http > publish-output.log 2>&1 || status=$?
+          npm publish --tag "$dist_tag" --provenance --access public --ignore-scripts --loglevel=http > publish-output.log 2>&1 || status=$?
           # Report only status codes, never request parameters or credentials.
           awk '/POST [0-9]+ .*oidc\/token\/exchange/ { match($0, /POST [0-9]+/); print "::notice::npm OIDC exchange HTTP " substr($0,RSTART+5,3) }
                /PUT [0-9]+ https:\/\/registry\.npmjs\.org\/chatcc-agent / { match($0, /PUT [0-9]+/); print "::notice::npm publish HTTP " substr($0,RSTART+4,3) }' publish-output.log

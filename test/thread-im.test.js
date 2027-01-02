@@ -270,6 +270,8 @@ test('successful probe and meta retain the flag through diagnostic compaction', 
   const huge = Array.from({ length: 200 }, (_, i) => ({ id: String(i), label: 'x'.repeat(300) }));
   await im.sendCustomMessage(app, 'server_meta', { ...meta, runtimes: huge });
   await im.sendCustomMessage(app, 'capability_probe_response', { ...probe, runtime_probe: { runtimes: huge } });
+  const { version } = require('../package.json');
+  expect(frames[0]).toMatchObject({ agentVersion: version, agent_version: version });
   expect(frames[0].capabilities.codexhost_threads_v1).toBe(true);
   expect(frames[1].capability_map.codexhost_threads_v1).toBe(true);
   expect(frames[1].capability_probe_complete).toBe(true);

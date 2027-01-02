@@ -5,6 +5,32 @@ const {
 } = require('../src/npm-maintenance');
 
 describe('npm maintenance jobs', () => {
+  test.each([
+    ['0.8.63', false],
+    ['0.9.0-beta.1+build.2', false],
+    ['0.9.0-beta.2', true],
+    ['0.9.0-rc.1', true],
+    ['0.9.0', true],
+  ])('checks %s against the installed beta', (output, expected) => {
+    const result = runNpmUpdateCheck({ currentVersion: '0.9.0-beta.1' }, {
+      npmOutputResult: () => ({ output }),
+    });
+    expect(result.update_available).toBe(expected);
+  });
+
+  test.each(['0.8.63', ''])('never replaces a beta with an old or unresolved latest (%s)', output => {
+    const install = jest.fn();
+    const result = runNpmUpgrade({ oldVersion: '0.9.0-beta.1' }, {
+      currentNpmPrefix: () => '/opt/chatcc',
+      manualUpgradeCommand: () => 'manual command',
+      npmOutputResult: () => ({ output }),
+      installPackageWithRenameRepair: install,
+    });
+    expect(install).not.toHaveBeenCalled();
+    if (output) expect(result.no_update).toBe(true);
+    else expect(result.success).toBe(false);
+  });
+
   test('keeps successful npm install stderr so npm warnings remain diagnosable', () => {
     const output = npmOutput(['install', '-g', 'chatcc-agent@0.8.27'], {
       command: '/fake/npm',
