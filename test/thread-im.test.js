@@ -50,7 +50,8 @@ function incoming(frame, from = app) {
 }
 
 beforeEach(async () => {
-  root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'thread-im-')));
+  // The workspace policy rejects the default Linux temp directory (/tmp).
+  root = fs.realpathSync(fs.mkdtempSync(path.join(os.homedir(), '.thread-im-')));
   frames = [];
   record = { state: 'verified', capability: E2EE_CAPABILITY, key_id: vectors.key_id,
     ever_verified: true, handshake: { handshake_id: 'verified-handshake' } };

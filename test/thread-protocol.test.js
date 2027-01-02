@@ -92,7 +92,8 @@ function connect(overrides = {}) {
 }
 
 beforeEach(() => {
-  root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'thread-test-')));
+  // The workspace policy rejects the default Linux temp directory (/tmp).
+  root = fs.realpathSync(fs.mkdtempSync(path.join(os.homedir(), '.thread-test-')));
   project = path.join(root, 'demo');
   fs.mkdirSync(project);
   base = { workspace_path: project, thread_id: 'th' };
